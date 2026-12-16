@@ -1,0 +1,34 @@
+# BlitzkriegBot — docker compose deployment
+#
+#   touch .env            # first boot fills in panel credentials + DB key
+#   docker compose up -d --build
+#   open http://127.0.0.1:51888/panel
+#
+# Panel credentials: grep BLITZKRIEG_PANEL .env
+# Logs:              docker compose logs -f
+# Stop:              docker compose down
+#
+# Faster build with prebuilt binaries (x86_64, glibc>=2.39):
+#   dockerfile: Dockerfile.prebuilt   (swap the line below)
+
+services:
+  blitzkrieg:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: blitzkriegbot:latest
+    container_name: blitzkrieg
+    restart: unless-stopped
+    # Loopback only by default — expose via tunnel/reverse proxy, not raw.
+    ports:
+      - "127.0.0.1:51888:51888"
+    volumes:
+      - ./data:/app/data
+      - ./.env:/app/.env
+    environment:
+      # Optional egress proxy, e.g. for Polymarket access:
+      # HTTPS_PROXY: http://host.docker.internal:7890
+      # HTTP_PROXY: http://host.docker.internal:7890
+      NO_PROXY: 127.0.0.1,localhost
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

@@ -1,0 +1,17 @@
+.git
+data
+.env
+panel-screenshot.png
+shoot_panel.py
+synth_archive_gen.py
+backtest-run
+*.md
+!README.md
+ui/webapp/webui/node_modules
+# Keep only the two release binaries + built panel for Dockerfile.prebuilt;
+# the source build recompiles everything anyway.
+target/*
+!target/release
+target/release/*
+!target/release/blitzkrieg
+!target/release/blitzkrieg-core

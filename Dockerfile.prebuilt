@@ -1,0 +1,22 @@
+# BlitzkriegBot — prebuilt binaries (no Rust/Node toolchain needed)
+# Uses the binaries already in target/release/ and the built panel in
+# ui/webapp/webui/dist/. Builds in seconds.
+#
+# Build:  docker build -f Dockerfile.prebuilt -t blitzkriegbot .
+# Note:   binaries are x86_64 Linux, glibc >= 2.39 (built on Ubuntu 24.04),
+#         hence the ubuntu:24.04 runtime. For other arch/glibc, use the
+#         source Dockerfile instead.
+
+FROM ubuntu:24.04
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY target/release/blitzkrieg /app/target/release/blitzkrieg
+COPY target/release/blitzkrieg-core /app/target/release/blitzkrieg-core
+COPY ui/webapp/webui/dist /app/ui/webapp/webui/dist
+COPY .env.example /app/.env.example
+VOLUME ["/app/data"]
+EXPOSE 51888
+ENV BLITZKRIEG_PANEL_ADDR=0.0.0.0:51888
+CMD ["./target/release/blitzkrieg", "run", "--mode", "dry"]
