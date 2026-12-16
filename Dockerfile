@@ -18,7 +18,7 @@ FROM rust:1-bookworm AS builder
 WORKDIR /build
 COPY . .
 # Low-memory hosts: docker build --build-arg CARGO_BUILD_JOBS=2 .
-ARG CARGO_BUILD_JOBS=
+ARG CARGO_BUILD_JOBS=default
 ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 RUN cargo build --release --locked \
       -p blitzkrieg-launcher \
