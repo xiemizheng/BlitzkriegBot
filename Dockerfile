@@ -39,6 +39,10 @@ COPY --from=webui /build/webui/dist /app/ui/webapp/webui/dist
 # Second copy in the release-archive shape (<bin>/../webui) the panel
 # probes first — belt and braces if the layout ever changes.
 COPY --from=webui /build/webui/dist /app/target/webui
+# Lua strategy packages + configs live in user_layer/ — the core scans
+# user_layer/strategies_lua at startup; without this the strategy list
+# is empty.
+COPY user_layer /app/user_layer
 COPY .env.example /app/.env.example
 # data/ holds sqlite, logs, archives, ledger — mount a volume here.
 VOLUME ["/app/data"]
