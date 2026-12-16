@@ -36,6 +36,9 @@ WORKDIR /app
 COPY --from=builder /build/target/release/blitzkrieg /app/target/release/blitzkrieg
 COPY --from=builder /build/target/release/blitzkrieg-core /app/target/release/blitzkrieg-core
 COPY --from=webui /build/webui/dist /app/ui/webapp/webui/dist
+# Second copy in the release-archive shape (<bin>/../webui) the panel
+# probes first — belt and braces if the layout ever changes.
+COPY --from=webui /build/webui/dist /app/target/webui
 COPY .env.example /app/.env.example
 # data/ holds sqlite, logs, archives, ledger — mount a volume here.
 VOLUME ["/app/data"]

@@ -15,6 +15,7 @@ WORKDIR /app
 COPY target/release/blitzkrieg /app/target/release/blitzkrieg
 COPY target/release/blitzkrieg-core /app/target/release/blitzkrieg-core
 COPY ui/webapp/webui/dist /app/ui/webapp/webui/dist
+COPY ui/webapp/webui/dist /app/target/webui
 COPY .env.example /app/.env.example
 VOLUME ["/app/data"]
 EXPOSE 51888
