@@ -25,7 +25,7 @@ on:
       - "ui/**"
       - "Cargo.toml"
       - "Cargo.lock"
-  tags: ["v*"]
+    tags: ["v*"]
 
 permissions:
   contents: read
