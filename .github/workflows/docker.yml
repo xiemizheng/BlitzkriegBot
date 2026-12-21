@@ -87,6 +87,8 @@ jobs:
     runs-on: ubuntu-24.04
     needs: build
     steps:
+      - uses: actions/checkout@v4
+
       - name: Download digests
         uses: actions/download-artifact@v4
         with:
@@ -104,6 +106,14 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Compute version-date tag
+        id: verdate
+        run: |
+          VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          DATE=$(TZ='Asia/Shanghai' date +%m%d)
+          echo "tag=${VERSION}-${DATE}" >> "$GITHUB_OUTPUT"
+          echo "Version-date tag: ${VERSION}-${DATE}"
+
       - name: Docker meta
         id: meta
         uses: docker/metadata-action@v5
@@ -111,6 +121,7 @@ jobs:
           images: ${{ env.IMAGE }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=${{ steps.verdate.outputs.tag }}
             type=sha,format=short
             type=ref,event=tag
 
