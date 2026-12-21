@@ -77,6 +77,7 @@ impl Core {
         // 任何账户写面落库即切换。库里带的轮次锚点同时压过 env 键：
         // `sql_round_anchors` 告诉下面的 env 锚点循环跳过这些账户（否则一条
         // 陈旧的 env 键会把「库里权威」炸回「fail-closed 拒启」）。
+        let mut sql_has_persisted_lifecycle = false;
         let sql_round_anchors: std::collections::HashSet<String> = if let Some(s) = &sqlite {
             let rows = s.risk_db().load_accounts().unwrap_or_else(|e| {
                 panic!(
@@ -88,6 +89,14 @@ impl Core {
                 .risk_db()
                 .load_settings()
                 .unwrap_or_else(|e| panic!("refusing to boot: account_settings read failed ({e})"));
+            let default_id = crate::model::default_account_id();
+            sql_has_persisted_lifecycle = settings
+                .get(default_id.as_str())
+                .and_then(|keys| keys.get(crate::lifecycle_gate::LIFECYCLE_PERSISTENCE_SETTING))
+                .is_some_and(|raw| {
+                    serde_json::from_str::<crate::lifecycle_gate::LifecyclePersistenceState>(raw)
+                        .is_ok()
+                });
             let anchors: std::collections::HashSet<String> = settings
                 .into_iter()
                 .filter(|(_, keys)| {
@@ -359,11 +368,15 @@ impl Core {
             "BK_RISK_BULKHEAD_DIRECTIONAL_PCT",
             "BK_RISK_BULKHEAD_MARKET_MAKING_PCT",
             "BK_RISK_BULKHEAD_ARBITRAGE_PCT",
+            "BK_RISK_BULKHEAD_HEDGE_RESERVE_PCT",
             "BK_RISK_BULKHEAD_CATEGORY_MAX_DD_PCT",
         ]
         .iter()
         .any(|k| env_lookup(k).is_some());
-        if !config.risk.bulkhead.enabled && bulkhead_env_present {
+        // #784: arm 4-compartment capital bulkhead by default on durable/daemon
+        // boots (and whenever any BK_RISK_BULKHEAD_* env key is set); operators
+        // can still explicitly opt out via BK_RISK_BULKHEAD_ENABLED=false.
+        if !config.risk.bulkhead.enabled && (config.db_path.is_some() || bulkhead_env_present) {
             config.risk.bulkhead =
                 crate::risk::bulkhead::BulkheadConfig::from_env_lookup(&env_lookup);
         }
@@ -373,6 +386,7 @@ impl Core {
                 directional_pct = %bh.directional_pct,
                 market_making_pct = %bh.market_making_pct,
                 arbitrage_pct = %bh.arbitrage_pct,
+                hedge_reserve_pct = %bh.hedge_reserve_pct,
                 category_max_dd_pct = %bh.category_max_drawdown_pct,
                 "multi-modal physical risk bulkhead armed"
             );
@@ -905,8 +919,7 @@ impl Core {
             String,
             std::collections::VecDeque<crate::trade::TradeRecord>,
         > = HashMap::new();
-        let mut boot_lifecycle_registry =
-            crate::lifecycle_gate::StrategyLifecycleRegistry::default();
+        let boot_lifecycle_registry = crate::lifecycle_gate::StrategyLifecycleRegistry::default();
         let boot_hydrate_ms = now_ms();
         if let Some(log) = trade_log.as_ref() {
             use crate::contracts::trades::{TradeRead, TradeScope};
@@ -950,11 +963,6 @@ impl Core {
                         }
                     }
                 }
-            }
-            for (strategy, hist) in &boot_recent_verified_trades {
-                let slice: Vec<crate::trade::TradeRecord> = hist.iter().cloned().collect();
-                let _ =
-                    boot_lifecycle_registry.evaluate_and_apply(strategy, &slice, boot_hydrate_ms);
             }
         }
         let boot_strategy_corr_pairs = crate::attribution::compute_strategy_live_correlation_pairs(
@@ -1031,6 +1039,7 @@ impl Core {
                 reg.install(Box::new(ext), cfg.path);
                 reg
             },
+            persisted_enabled_extensions: Vec::new(),
             shadow_evolution: ShadowEvolution::new_with_env_path(shadow_cfg, &[], shadow_env_path),
             trade_log: trade_log.clone(),
             order_db,
@@ -1071,8 +1080,10 @@ impl Core {
             account_gates: HashMap::new(),
             venue_halts: VenueHalts::default(),
             last_error: None,
+            order_amend_log: crate::orderflow_obs::OrderAmendLog::default(),
+            rejection_log: crate::risk::rejection_log::RejectionLog::default(),
             persist_positions_failures: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-            recon_watermark_ms: 0,
+            recon_dedup: crate::position_db::ReconDedupState::default(),
             boot_replayed_journal,
             last_self_check: None,
             applied_log,
@@ -1173,6 +1184,10 @@ impl Core {
         {
             panic!("refusing to boot: {e}");
         }
+        // Hydrate lifecycle states from historical trades strictly AFTER the
+        // persisted SQLite graveyard snapshot has been installed, so persisted
+        // toggle/blacklist/clear/revive decisions remain the single source of truth.
+        core.hydrate_lifecycle_from_boot_trades(boot_hydrate_ms, !sql_has_persisted_lifecycle);
         // The kill switch and the freeze book land AFTER the struct exists
         // (they run the freeze paths, which emit and touch the book). The
         // entry caps were restored into `config` above, so the gate the boot

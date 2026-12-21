@@ -374,6 +374,7 @@ impl Core {
         // every undeclared batch) finds no governed scope and skips
         // untouched.
         self.arb_precheck_filter(&mut tokens);
+        self.filter_atomic_pair_bulkhead(&mut tokens);
         // ── RFC 568 阶段一（补钉 3 的落点）：声明受理在 arb_precheck 过闸
         // 之后 —— 预检拒整批 ⇒ 不入账（凭证维度由预检管，声明不重复校验）；
         // 过闸 ⇒ 逐腿 declare 进 PairBook。存活判定直接用 precheck 后的
@@ -820,6 +821,9 @@ impl Core {
             {
                 self.apply_smart_route_execution_upgrade(&mut req, time_left_sec);
             }
+            if !req_is_hedge {
+                self.upgrade_crossing_maker_then_taker_entry(&mut req, now_ms);
+            }
             // Tiered early-entry, payoff-asymmetry, regime, total-equity drawdown,
             // lifecycle probation, and Fractional Kelly edge sizing.
             if req.side == crate::model::Side::Buy
@@ -829,6 +833,13 @@ impl Core {
             {
                 self.stats.note_place_rejected(req.account_id.as_str());
                 continue;
+            }
+            if !is_hedge_taker_rescue
+                && !req_is_hedge
+                && req.side == crate::model::Side::Buy
+                && !crate::risk::is_close_intent(&req.internal_key)
+            {
+                self.clamp_hedge_pair_share_cap(&mut req, &name);
             }
             // #1199: silent clamp to the account's per-order notional cap —
             // an over-cap ticket is SIZED DOWN to the cap instead of refused.
@@ -1268,6 +1279,7 @@ impl Core {
         // kernel-side pipeline cycle for cycle). Ungoverned scopes
         // short-circuit before touching anything.
         self.arb_precheck_filter(&mut tokens);
+        self.filter_atomic_pair_bulkhead(&mut tokens);
         // The physics projection the base cycle judged (E25): refreshed for
         // THIS cycle's round clock by `replay_candidates`.
         let policy_time_left_sec = self
@@ -1459,6 +1471,9 @@ impl Core {
             {
                 self.apply_smart_route_execution_upgrade(&mut req, policy_time_left_sec);
             }
+            if !req_is_hedge {
+                self.upgrade_crossing_maker_then_taker_entry(&mut req, now_ms);
+            }
             if req.side == crate::model::Side::Buy
                 && !crate::risk::is_close_intent(&req.internal_key)
                 && !req_is_hedge
@@ -1472,6 +1487,13 @@ impl Core {
             {
                 self.stats.note_place_rejected(req.account_id.as_str());
                 continue;
+            }
+            if !is_hedge_taker_rescue
+                && !req_is_hedge
+                && req.side == crate::model::Side::Buy
+                && !crate::risk::is_close_intent(&req.internal_key)
+            {
+                self.clamp_hedge_pair_share_cap(&mut req, &name);
             }
             // #1199: silent clamp to the per-order notional cap — the SAME
             // seam as the real cycle above, for the same reason: it must run
@@ -1778,6 +1800,48 @@ impl Core {
     /// Eliminates passive-Maker adverse selection (where winners run away
     /// unfilled and 100% of reversing losers sweep through the resting bid),
     /// boosting both fill frequency and realized win rate at `0.08-0.40c` fee.
+    /// Maker-First Taker fee circuit breaker: halts non-exit Taker upgrades for
+    /// a strategy when its rolling verified Taker-entry trades are burning fee
+    /// budget faster than gross alpha can cover, while leaving 0%-fee Maker
+    /// entries and protective exits unaffected.
+    pub(crate) fn is_taker_fee_budget_breached(&self, strategy: &str) -> bool {
+        let budget_ratio = self.spot_panic_guard.smart_route_taker_fee_budget_ratio();
+        if budget_ratio <= Decimal::ZERO {
+            return false;
+        }
+        let Some(trades) = self.recent_verified_trades.get(strategy) else {
+            return false;
+        };
+        let mut taker_count = 0usize;
+        let mut total_fees = Decimal::ZERO;
+        let mut total_gross = Decimal::ZERO;
+        let mut total_net = Decimal::ZERO;
+        let mut total_cost = Decimal::ZERO;
+        for t in trades.iter().rev() {
+            if t.was_maker_entry {
+                continue;
+            }
+            taker_count += 1;
+            total_fees += t.fees_usd.max(Decimal::ZERO);
+            total_gross += t.gross_pnl_usd;
+            total_net += t.net_pnl_usd;
+            total_cost += t.cost_usd.max(Decimal::ZERO);
+            if taker_count >= crate::spot_panic::SMART_ROUTE_TAKER_FEE_BUDGET_WINDOW {
+                break;
+            }
+        }
+        if taker_count < crate::spot_panic::SMART_ROUTE_TAKER_FEE_BUDGET_MIN_TRADES
+            || total_fees <= Decimal::ZERO
+        {
+            return false;
+        }
+        if total_net <= Decimal::ZERO && total_fees >= total_cost * rust_decimal_macros::dec!(0.01)
+        {
+            return true;
+        }
+        total_gross > Decimal::ZERO && total_fees > total_gross * budget_ratio
+    }
+
     pub(crate) fn apply_smart_route_execution_upgrade(
         &self,
         req: &mut crate::model::OrderRequest,
@@ -1789,6 +1853,32 @@ impl Core {
             || req.strategy.starts_with("pair_")
             || req.strategy.contains("market_maker")
         {
+            return;
+        }
+        // Maker-First discipline: suppress discretionary Maker->Taker upgrades
+        // in defensive market patterns or elevated/panic/unsure macro regimes.
+        if self.spot_panic_guard.is_enabled()
+            && (self.spot_panic_guard.market_pattern().is_defensive()
+                || self.spot_panic_guard.is_elevated()
+                || self.spot_panic_guard.is_panic()
+                || self.spot_panic_guard.is_unsure())
+        {
+            tracing::debug!(
+                target: "strategy",
+                strategy = %req.strategy,
+                pattern = %self.spot_panic_guard.market_pattern().as_str(),
+                regime = %self.spot_panic_guard.regime_wire_name(),
+                "smart-route maker->taker upgrade suppressed in defensive or elevated regime"
+            );
+            return;
+        }
+        if self.is_taker_fee_budget_breached(&req.strategy) {
+            tracing::debug!(
+                target: "strategy",
+                strategy = %req.strategy,
+                budget_ratio = %self.spot_panic_guard.smart_route_taker_fee_budget_ratio(),
+                "smart-route maker->taker upgrade suppressed by taker fee circuit breaker"
+            );
             return;
         }
         if self
@@ -1839,8 +1929,76 @@ impl Core {
         if impact > crate::spot_panic::SMART_ROUTE_MAX_IMPACT {
             return;
         }
+        // Require remaining payoff upside to cover at least 2x per-share Taker
+        // execution drag (fee + expected slippage + sweep impact).
+        let fee_per_share = crate::exit_policy::fee_schedule().fee_per_share(worst);
+        let expected_slip = self
+            .realized_slippage
+            .expected_taker_slippage(&req.strategy)
+            .max(Decimal::ZERO);
+        let exec_drag = fee_per_share + expected_slip + impact;
+        let remaining_upside = (Decimal::ONE - worst).max(Decimal::ZERO);
+        if remaining_upside < exec_drag * crate::spot_panic::SMART_ROUTE_TAKER_MIN_UPSIDE_DRAG_MULT
+        {
+            tracing::debug!(
+                target: "strategy",
+                strategy = %req.strategy,
+                worst = %worst,
+                exec_drag = %exec_drag,
+                remaining_upside = %remaining_upside,
+                "smart-route maker->taker upgrade suppressed: upside does not cover execution drag"
+            );
+            return;
+        }
         req.mode = crate::model::FillPolicy::Taker;
         req.price = worst;
+    }
+
+    /// Direct-Taker fast path for `MakerThenTaker` opening BUYs whose quote
+    /// already crosses the live ask (`req.price >= best_ask`).
+    ///
+    /// Submitting a crossing post-only order only to fail with `WouldCross`
+    /// wastes a round-trip and bypasses Taker L2 depth sizing; upgrading up
+    /// front (bounded by `+2c` chase cap and `>= 5` available shares) lets the
+    /// order enter `apply_tiered_quant_sizing` as an honest Taker.
+    pub(crate) fn upgrade_crossing_maker_then_taker_entry(
+        &self,
+        req: &mut crate::model::OrderRequest,
+        now_ms: i64,
+    ) {
+        if req.mode != crate::model::FillPolicy::MakerThenTaker
+            || req.side != crate::model::Side::Buy
+            || crate::risk::is_close_intent(&req.internal_key)
+        {
+            return;
+        }
+        if (self.spot_panic_guard.is_enabled()
+            && (self.spot_panic_guard.market_pattern().is_defensive()
+                || self.spot_panic_guard.is_panic()))
+            || self.is_taker_fee_budget_breached(&req.strategy)
+        {
+            return;
+        }
+        let Some(best_ask) = self.books.get(&req.token_id).and_then(|b| b.best_ask()) else {
+            return;
+        };
+        if best_ask <= Decimal::ZERO || req.price < best_ask {
+            return;
+        }
+        let cap = (req.price + Decimal::new(2, 2)).min(Decimal::new(99, 2));
+        let Some((_, worst, chase_size)) = self.marketable_walk_up_to(
+            crate::model::Side::Buy,
+            &req.token_id,
+            req.size,
+            Decimal::from(5),
+            cap,
+            now_ms,
+        ) else {
+            return;
+        };
+        req.mode = crate::model::FillPolicy::Taker;
+        req.price = worst;
+        req.size = chase_size;
     }
 
     /// Multiplicative risk & Fractional-Kelly sizing pipeline shared by both
@@ -1848,8 +2006,8 @@ impl Core {
     /// - Uses total account equity (`cash + open_cost`) for drawdown scaling so
     ///   deploying cash into open positions never triggers false drawdown throttling.
     /// - Multiplies `early_scale * payoff_scale * regime_scale * dd_scale * probation_scale * kelly_scale`
-    ///   (clamped to `[0.15, 1.35]`), allowing strong positive Kelly edge (`> 1.0x`)
-    ///   to tilt size upward within downstream notional caps.
+    ///   (clamped strictly to `[0.15, 1.00]`), acting purely as a defensive risk
+    ///   throttle so configured `size_pct` budgets are never silently amplified.
     /// - Floors downsizing at the venue minimum (`5` shares on Live Polymarket,
     ///   `1` share otherwise) rather than global `config.min_shares` (which
     ///   previously clobbered all light sizing when `min_shares == req.size`).
@@ -1873,9 +2031,9 @@ impl Core {
         if probation_scale <= Decimal::ZERO {
             return false;
         }
-        let early_scale = self
-            .spot_panic_guard
-            .early_entry_size_scale(strategy_name, time_left_sec);
+        let early_scale =
+            self.spot_panic_guard
+                .early_entry_size_scale(strategy_name, req.price, time_left_sec);
         let mut payoff_scale = self
             .spot_panic_guard
             .payoff_size_scale(strategy_name, req.price);
@@ -1884,6 +2042,7 @@ impl Core {
         let mut corr_scale = Decimal::ONE;
         let mut calib_scale = Decimal::ONE;
         let mut obi_scale = Decimal::ONE;
+        let mut depth_scale = Decimal::ONE;
         let mut cap_kelly_upside = false;
         if live_quant {
             let cur_eq = self.account_total_equity(&req.account_id);
@@ -1903,6 +2062,20 @@ impl Core {
             let is_up = matches!(req_dir, crate::model::SignalDirection::Up);
             let round_dur_sec = self.round_family_of_token(req.account_id.as_str(), &req.token_id);
             let book_ref = self.books.get(&req.token_id);
+            if req.mode == crate::model::FillPolicy::Taker
+                && req.size > Decimal::ZERO
+                && let Some(b) = book_ref
+                && !b.asks.is_empty()
+            {
+                // Cap single Taker BUY participation at 35% of visible top-5 ask depth
+                // so one order cannot sweep through a thin book and amplify slippage.
+                const MAX_TAKER_DEPTH_PARTICIPATION: Decimal = rust_decimal_macros::dec!(0.35);
+                let visible_ask_shares: Decimal = b.asks.iter().take(5).map(|(_, s)| *s).sum();
+                let max_safe_shares = visible_ask_shares * MAX_TAKER_DEPTH_PARTICIPATION;
+                if max_safe_shares > Decimal::ZERO && req.size > max_safe_shares {
+                    depth_scale = (max_safe_shares / req.size).min(Decimal::ONE);
+                }
+            }
             if let Some(obi) =
                 book_ref.and_then(|b| b.top_n_imbalance(crate::spot_panic::L2_OBI_TOP_LEVELS))
             {
@@ -1945,10 +2118,14 @@ impl Core {
                     l2_buy_px,
                     fee_per_share + slip_per_share,
                 );
-                // When edge is non-positive, throttle to 0.40x here and let
-                // `admission::place` emit the explicit `fair_value_negative_ev`
-                // rejection when outside tick tolerance.
-                kelly_scale = if raw_kelly <= Decimal::ZERO {
+                // Contrarian mean-reversion (`reversion_fade_5m_maker`) buys
+                // oversold dips whose stabilized rebounds sit near or above the
+                // lagged BS spot fair-value while falling knives look like a
+                // huge positive edge; keep `kelly_scale` neutral (`1.0x`) so
+                // stabilized winners are never throttled smaller than falling knives.
+                kelly_scale = if strategy_name == "reversion_fade_5m_maker" {
+                    Decimal::ONE
+                } else if raw_kelly <= Decimal::ZERO {
                     rust_decimal_macros::dec!(0.40)
                 } else {
                     raw_kelly
@@ -2073,14 +2250,17 @@ impl Core {
             if cap_kelly_upside {
                 kelly_scale = kelly_scale.min(Decimal::ONE);
             }
-            // Preserve per-trade profit on Smart-Routed trades with confirmed
-            // positive Kelly edge (`kelly_scale >= 1.0`): do not crush a healthy
-            // +EV ticket by 70% (`payoff_scale = 0.30`) down to dust shares.
-            if self.spot_panic_guard.auto_route_enabled() && kelly_scale >= Decimal::ONE {
+            // Preserve per-trade profit on Smart-Routed high-confidence trades
+            // (`price > 0.70`) with confirmed positive Kelly edge (`kelly_scale >= 1.0`),
+            // while keeping the mid-high variance-zone throttle intact for `<= 0.70`.
+            if self.spot_panic_guard.auto_route_enabled()
+                && kelly_scale >= Decimal::ONE
+                && req.price > rust_decimal_macros::dec!(0.70)
+            {
                 let floor = if req.price <= crate::spot_panic::SMART_ROUTE_EARLY_HIGH_PRICE_CAP {
-                    rust_decimal_macros::dec!(0.85)
+                    rust_decimal_macros::dec!(0.75)
                 } else {
-                    rust_decimal_macros::dec!(0.65)
+                    rust_decimal_macros::dec!(0.55)
                 };
                 payoff_scale = payoff_scale.max(floor);
             }
@@ -2092,36 +2272,34 @@ impl Core {
             * probation_scale
             * corr_scale
             * calib_scale
-            * obi_scale;
+            * obi_scale
+            * depth_scale;
         let combined_scale = (downside_scale * kelly_scale)
-            .clamp(
-                rust_decimal_macros::dec!(0.15),
-                rust_decimal_macros::dec!(1.35),
-            )
+            .clamp(rust_decimal_macros::dec!(0.15), Decimal::ONE)
             .round_dp(4);
         if combined_scale != Decimal::ONE {
             let scaled =
                 ((req.size * combined_scale) * Decimal::from(100)).trunc() / Decimal::from(100);
-            let is_live_poly = self.config.mode == crate::model::Mode::Live
-                && self
-                    .accounts
-                    .account(&req.account_id)
-                    .is_some_and(|a| a.venue.eq_ignore_ascii_case("polymarket"));
-            let venue_floor = if is_live_poly {
+            let is_poly = self
+                .accounts
+                .account(&req.account_id)
+                .is_some_and(|a| a.venue.eq_ignore_ascii_case("polymarket"));
+            let venue_floor = if is_poly {
                 Decimal::from(5).min(req.size)
             } else {
                 Decimal::ONE.min(req.size)
             };
-            // Small-bankroll integrity: on Live Polymarket (5-share minimum lot),
-            // if quantitative risk throttles cut the target to <= 50% of the
-            // minimum lot (or below half the floor under active drawdown /
-            // probation / overconfidence scaling), SKIP the trade rather than
-            // rounding back up to 5 full shares and violating risk budgets.
+            // Small-bankroll integrity: on Polymarket (5-share minimum lot) in both Dry
+            // and Live modes, if quantitative risk throttles cut the target to <= 50% of
+            // the minimum lot (or below half the floor under active drawdown / probation /
+            // overconfidence scaling), SKIP the trade rather than rounding back up to 5
+            // full shares and violating risk budgets.
             let severe_risk_throttle = dd_scale < Decimal::ONE
                 || probation_scale < Decimal::ONE
                 || calib_scale < Decimal::ONE
-                || corr_scale < Decimal::ONE;
-            if is_live_poly
+                || corr_scale < Decimal::ONE
+                || depth_scale < Decimal::ONE;
+            if is_poly
                 && combined_scale < Decimal::ONE
                 && scaled < venue_floor
                 && (combined_scale <= rust_decimal_macros::dec!(0.50)
@@ -2141,14 +2319,7 @@ impl Core {
                 );
                 return false;
             }
-            let adjusted = if combined_scale < Decimal::ONE {
-                scaled.max(venue_floor).min(req.size)
-            } else {
-                let upside_cap =
-                    ((req.size * rust_decimal_macros::dec!(1.35)) * Decimal::from(100)).trunc()
-                        / Decimal::from(100);
-                scaled.max(req.size).min(upside_cap)
-            };
+            let adjusted = scaled.max(venue_floor).min(req.size);
             if adjusted > Decimal::ZERO && adjusted != req.size {
                 tracing::info!(
                     target: "strategy",
@@ -2162,6 +2333,7 @@ impl Core {
                     probation_scale = %probation_scale,
                     corr_scale = %corr_scale,
                     calib_scale = %calib_scale,
+                    depth_scale = %depth_scale,
                     kelly_scale = %kelly_scale,
                     scale = %combined_scale,
                     "tiered quant entry sizing: {} -> {} shares",
@@ -2172,6 +2344,73 @@ impl Core {
             }
         }
         true
+    }
+
+    /// When `hedge_exit_enabled` is active on an account, a binary entry can
+    /// later require buying the opposite leg to lock a `$1.00` complete set.
+    /// Cap opening share size so the worst-case complete-set notional
+    /// (`shares * $1.00`) stays coupled to the configured `size_pct`
+    /// (`min(4%, max(2.0 * size_pct, 2%))`, or `4%` in fixed-USD mode),
+    /// preventing inverse-price share inflation (`budget / price`) and
+    /// high-price oversized bets from producing asymmetric tail losses.
+    pub(crate) fn clamp_hedge_pair_share_cap(
+        &self,
+        req: &mut crate::model::OrderRequest,
+        strategy_name: &str,
+    ) {
+        const HEDGE_PAIR_MAX_EQUITY_FRAC: Decimal = rust_decimal_macros::dec!(0.04);
+        const HEDGE_PAIR_MIN_EQUITY_FRAC: Decimal = rust_decimal_macros::dec!(0.02);
+        const HEDGE_PAIR_SIZE_PCT_MULTIPLIER: Decimal = rust_decimal_macros::dec!(2.0);
+
+        if !self.config.auto_exits_enabled
+            || !self.exit_config_for(&req.account_id).hedge_exit_enabled
+        {
+            return;
+        }
+        let total_equity = self.account_total_equity(&req.account_id);
+        if total_equity <= Decimal::ZERO {
+            return;
+        }
+        let configured_size_pct = self
+            .engine
+            .as_ref()
+            .map(|e| {
+                e.effective_sizing_for_account(strategy_name, req.account_id.as_str())
+                    .size_pct
+            })
+            .unwrap_or(Decimal::ZERO);
+        let pair_cap_frac = if configured_size_pct > Decimal::ZERO {
+            ((configured_size_pct / Decimal::ONE_HUNDRED) * HEDGE_PAIR_SIZE_PCT_MULTIPLIER)
+                .clamp(HEDGE_PAIR_MIN_EQUITY_FRAC, HEDGE_PAIR_MAX_EQUITY_FRAC)
+        } else {
+            HEDGE_PAIR_MAX_EQUITY_FRAC
+        };
+        let max_shares_raw = total_equity * pair_cap_frac;
+        let max_shares = (max_shares_raw * Decimal::from(100)).trunc() / Decimal::from(100);
+        let is_poly = self
+            .accounts
+            .account(&req.account_id)
+            .is_some_and(|a| a.venue.eq_ignore_ascii_case("polymarket"));
+        let venue_floor = if is_poly {
+            Decimal::from(5).min(req.size)
+        } else {
+            Decimal::ONE.min(req.size)
+        };
+        let capped = max_shares.max(venue_floor);
+        if capped > Decimal::ZERO && capped < req.size {
+            tracing::info!(
+                target: "strategy",
+                strategy = %strategy_name,
+                account = %req.account_id,
+                total_equity = %total_equity.round_dp(2),
+                size_pct = %configured_size_pct,
+                pair_cap_pct = %(pair_cap_frac * Decimal::ONE_HUNDRED).round_dp(2),
+                old_size = %req.size,
+                capped_size = %capped,
+                "hedge-pair worst-case notional cap clamped share size"
+            );
+            req.size = capped;
+        }
     }
 
     /// Enable or configure the multi-modal risk bulkhead (default 30% Directional /
@@ -2403,10 +2642,116 @@ impl Core {
         Ok(())
     }
 
+    /// Atomic fresh-pair bulkhead pre-check: when a hedge/pair strategy emits
+    /// a 2-leg fresh opening batch for the same `(account_id, strategy, condition_id)`
+    /// (with no existing open leg on that condition), evaluate their COMBINED
+    /// notional against the category bulkhead cap BEFORE placing leg 1. If the
+    /// combined notional exceeds the bulkhead cap, reject ALL legs atomically
+    /// so the bulkhead can never admit leg 1 and strand it naked by rejecting leg 2.
+    fn filter_atomic_pair_bulkhead(
+        &mut self,
+        tokens: &mut Vec<(String, crate::model::OrderRequest)>,
+    ) {
+        if !self.risk.config().bulkhead.enabled || tokens.len() < 2 {
+            return;
+        }
+        let mut groups: HashMap<(crate::model::AccountId, String, String), Vec<usize>> =
+            HashMap::new();
+        for (idx, (_, req)) in tokens.iter().enumerate() {
+            if req.side == Side::Buy
+                && !crate::risk::is_close_intent(&req.internal_key)
+                && crate::position::is_hedge_strategy(&req.strategy)
+            {
+                groups
+                    .entry((
+                        req.account_id.clone(),
+                        req.strategy.clone(),
+                        req.condition_id.clone(),
+                    ))
+                    .or_default()
+                    .push(idx);
+            }
+        }
+        let mut drop_indices: HashSet<usize> = HashSet::new();
+        for ((account_id, strategy, condition_id), indices) in groups {
+            if indices.len() < 2 {
+                continue;
+            }
+            let has_open_leg = self.positions.open_positions().iter().any(|p| {
+                p.account_id == account_id
+                    && p.condition_id == condition_id
+                    && p.shares > Decimal::ZERO
+            });
+            if has_open_leg {
+                continue;
+            }
+            let batch_notional: Decimal = indices
+                .iter()
+                .map(|&i| tokens[i].1.price * tokens[i].1.size)
+                .sum();
+            let cat = crate::risk::bulkhead::StrategyCategory::classify(&strategy);
+            let (total_equity, cat_open_notional, cat_realized_pnl) =
+                self.bulkhead_category_metrics(&account_id, cat);
+            let cfg = &self.risk.config().bulkhead;
+            let effective_pct = self
+                .dynamic_bulkhead_weights_for_account(&account_id)
+                .into_iter()
+                .find(|w| w.category == cat)
+                .map_or_else(|| cfg.pct_for(cat), |w| w.effective_pct);
+            if let Err(e) = crate::risk::bulkhead::check_bulkhead_admission_with_pct(
+                cfg,
+                account_id.as_str(),
+                &strategy,
+                effective_pct,
+                batch_notional,
+                cat_open_notional,
+                cat_realized_pnl,
+                total_equity,
+            ) {
+                tracing::warn!(
+                    target: "strategy",
+                    strategy = %strategy,
+                    account = %account_id,
+                    condition_id = %condition_id,
+                    legs = indices.len(),
+                    batch_notional = %batch_notional,
+                    reason = %e.message,
+                    "atomic fresh-pair batch refused by risk bulkhead isolation (zero naked legs)"
+                );
+                for &idx in &indices {
+                    drop_indices.insert(idx);
+                    self.stats.note_place_rejected(account_id.as_str());
+                }
+            }
+        }
+        if !drop_indices.is_empty() {
+            let mut idx = 0usize;
+            tokens.retain(|_| {
+                let keep = !drop_indices.contains(&idx);
+                idx += 1;
+                keep
+            });
+        }
+    }
+
     /// Enforce category bulkhead capital & drawdown isolation for a candidate opening BUY.
     pub fn check_risk_bulkhead(&self, req: &OrderRequest) -> CoreResult<()> {
         let cfg = &self.risk.config().bulkhead;
         if !cfg.enabled || req.side != Side::Buy || crate::risk::is_close_intent(&req.internal_key)
+        {
+            return Ok(());
+        }
+        // Complementary hedge-leg exemption (draws on the dedicated 15% hedge_reserve_pct):
+        // if an opposite-side position is already open on the same `(account_id, condition_id)`,
+        // completing the pair reduces net directional risk and must never be blocked by the
+        // Arbitrage compartment cap into stranding a naked leg.
+        if crate::position::is_hedge_strategy(&req.strategy)
+            && self.positions.open_positions().iter().any(|p| {
+                p.account_id == req.account_id
+                    && p.condition_id == req.condition_id
+                    && p.token_id != req.token_id
+                    && p.shares > Decimal::ZERO
+            })
         {
             return Ok(());
         }
@@ -2461,10 +2806,14 @@ impl Core {
                 halted,
             });
         }
+        let hedge_reserve_pct = cfg.hedge_reserve_pct;
+        let hedge_reserve_usd = (total_equity * hedge_reserve_pct).max(Decimal::ZERO);
         crate::risk::bulkhead::BulkheadSummary {
             account_id: account_id.to_string(),
             enabled: cfg.enabled,
             total_equity_usd: total_equity,
+            hedge_reserve_pct,
+            hedge_reserve_usd,
             buckets,
         }
     }
@@ -2675,7 +3024,8 @@ mod startup_warmup_tests {
         .expect("spread arb xrp up fill");
 
         // 1. Same-direction ETH UP (2nd active directional asset alongside BTC UP):
-        // should be discounted by ~0.7559x (20 -> 15.11 shares), ignoring pair_*, spread_arb, and expired rounds.
+        // bilateral payoff_scale (0.45x at 0.52) stacks with ~0.7559x cross-asset discount
+        // (20 * 0.45 * 0.7559 ~= 6.80 shares), ignoring pair_*, spread_arb, and expired rounds.
         let mut eth_up = OrderRequest {
             strategy: "late_drift_5m_maker".into(),
             asset: "ETH".into(),
@@ -2698,12 +3048,13 @@ mod startup_warmup_tests {
             now_ms
         ));
         assert!(
-            eth_up.size > dec!(15.0) && eth_up.size < dec!(15.2),
-            "expected ~0.7559x single-peer cross-asset discount (ignoring pair_*, spread_arb & expired), got {}",
+            eth_up.size > dec!(6.78) && eth_up.size < dec!(6.84),
+            "expected ~0.45x * 0.7559x combined payoff + cross-asset discount (ignoring pair_*, spread_arb & expired), got {}",
             eth_up.size
         );
 
-        // 2. Opposite-direction ETH DOWN while BTC UP is open: zero cross-asset discount.
+        // 2. Opposite-direction ETH DOWN while BTC UP is open: zero cross-asset discount
+        // (only the 0.45x bilateral payoff_scale at 0.52 applies -> 9 shares).
         let mut eth_dn = OrderRequest {
             strategy: "late_drift_5m_maker".into(),
             asset: "ETH".into(),
@@ -2727,8 +3078,8 @@ mod startup_warmup_tests {
         ));
         assert_eq!(
             eth_dn.size,
-            dec!(20),
-            "opposite-direction ETH DOWN must not be discounted by BTC UP"
+            dec!(9),
+            "opposite-direction ETH DOWN must not be discounted by BTC UP (only 0.45x payoff_scale at 0.52)"
         );
     }
 
@@ -2835,8 +3186,9 @@ mod startup_warmup_tests {
             taker_eth_up.size
         );
 
-        // 3. Unpromoted mined_* directional strategy stacks BOTH the 0.7071x
-        // same-asset discount AND the 0.25x fail-closed Probation scale (~3.53).
+        // 3. Unpromoted mined_* directional strategy stacks bilateral 0.30x payoff_scale,
+        // 0.7071x same-asset discount, and 0.25x Probation scale -> clamped at 0.15x floor.
+        // Use 40 shares so the 0.15x target (6.0) stays above Polymarket's 5-share venue floor.
         let mut mined_btc_up = OrderRequest {
             strategy: "mined_btc_impulse_taker".into(),
             asset: "BTC".into(),
@@ -2845,7 +3197,7 @@ mod startup_warmup_tests {
             condition_id: "cond-btc".into(),
             side: Side::Buy,
             price: dec!(0.52),
-            size: dec!(20),
+            size: dec!(40),
             mode: FillPolicy::Taker,
             internal_key: "strat-mined-btc-up".into(),
             round_slot: active_slot,
@@ -2858,10 +3210,10 @@ mod startup_warmup_tests {
             true,
             now_ms
         ));
-        assert!(
-            mined_btc_up.size > dec!(3.5) && mined_btc_up.size < dec!(3.6),
-            "expected ~0.7071x * 0.25x combined correlation + probation discount for mined_* strategy, got {}",
-            mined_btc_up.size
+        assert_eq!(
+            mined_btc_up.size,
+            dec!(6),
+            "expected 0.15x floor from combined payoff + correlation + probation discount for mined_* strategy"
         );
 
         // 4. Expired prior-round position on a correlated peer must NOT discount next round.
@@ -2896,6 +3248,460 @@ mod startup_warmup_tests {
             next_round_sol.size,
             dec!(20),
             "expired prior-round correlated peer must not discount the next round"
+        );
+    }
+
+    #[test]
+    fn hedge_pair_share_cap_clamps_worst_case_complete_set_notional() {
+        use crate::model::{FillPolicy, Mode, OrderRequest, Side, default_account_id};
+        use rust_decimal_macros::dec;
+
+        let mut core = Core::new(CoreConfig {
+            mode: Mode::Dry,
+            dry_seed_balance: dec!(500),
+            trade_log_path: None,
+            order_log_path: None,
+            position_log_path: None,
+            ..Default::default()
+        });
+        core.set_balance(dec!(500));
+        core.config.positions.exit.hedge_exit_enabled = true;
+
+        // Cheap $0.30 entry requesting 100 shares ($30 entry notional, $100 worst-case
+        // complete-set notional = 20% of $500 equity) with fixed-USD mode (no engine
+        // size_pct) clamps to 20 shares (4% hard complete-set cap on $500 equity).
+        let mut req = OrderRequest {
+            strategy: "reversion_fade_5m_maker".into(),
+            asset: "BTC".into(),
+            direction: "up".into(),
+            token_id: "tok-btc-up".into(),
+            condition_id: "cond-btc".into(),
+            side: Side::Buy,
+            price: dec!(0.30),
+            size: dec!(100),
+            mode: FillPolicy::Taker,
+            internal_key: "test-hedge-cap".into(),
+            round_slot: 100,
+            account_id: default_account_id(),
+        };
+        core.clamp_hedge_pair_share_cap(&mut req, "reversion_fade_5m_maker");
+        assert_eq!(req.size, dec!(20));
+
+        // When proportional sizing is attached at size_pct = 1%, complete-set cap
+        // couples to 2.0 * 1% = 2% of $500 = 10 shares.
+        core.engine = Some(crate::engine::Engine::new(crate::engine::EngineConfig {
+            size_pct: dec!(1),
+            ..Default::default()
+        }));
+        req.size = dec!(100);
+        core.clamp_hedge_pair_share_cap(&mut req, "reversion_fade_5m_maker");
+        assert_eq!(req.size, dec!(10));
+
+        // High size_pct (e.g. 10%) still hard-caps complete-set shares at 4% ($20 on $500).
+        if let Some(eng) = core.engine.as_mut() {
+            eng.set_size_pct(dec!(10));
+        }
+        req.size = dec!(100);
+        core.clamp_hedge_pair_share_cap(&mut req, "reversion_fade_5m_maker");
+        assert_eq!(req.size, dec!(20));
+
+        // When auto_exits_enabled is false, hedge-exit cannot fire so share size is untouched.
+        core.config.auto_exits_enabled = false;
+        req.size = dec!(100);
+        core.clamp_hedge_pair_share_cap(&mut req, "reversion_fade_5m_maker");
+        assert_eq!(req.size, dec!(100));
+
+        // When hedge_exit_enabled is false, share size is untouched.
+        core.config.auto_exits_enabled = true;
+        core.config.positions.exit.hedge_exit_enabled = false;
+        req.size = dec!(100);
+        core.clamp_hedge_pair_share_cap(&mut req, "reversion_fade_5m_maker");
+        assert_eq!(req.size, dec!(100));
+    }
+
+    #[test]
+    fn bilateral_price_band_sizing_protects_coinflip_zone_and_blocks_kelly_override() {
+        use crate::model::{FillPolicy, Mode, OrderRequest, Side, default_account_id};
+        use rust_decimal_macros::dec;
+
+        let mut core = Core::new(CoreConfig {
+            mode: Mode::Dry,
+            dry_seed_balance: dec!(1020),
+            trade_log_path: None,
+            order_log_path: None,
+            position_log_path: None,
+            ..Default::default()
+        });
+        core.set_balance(dec!(1020));
+        core.config.positions.exit.hedge_exit_enabled = true;
+        core.spot_panic_guard.set_auto_route(true);
+        core.engine = Some(crate::engine::Engine::new(crate::engine::EngineConfig {
+            size_pct: dec!(10),
+            ..Default::default()
+        }));
+        let now_ms = 1_700_000_200_000_i64;
+        let slot = (now_ms / 300_000) * 300;
+
+        // Reproduce hft-84 (0.48, 212 raw shares at 10% of $1020) vs hft-80/82/83 (0.84, 121 raw shares).
+        let mut coinflip = OrderRequest {
+            strategy: "elevated_vol_breakout_maker".into(),
+            asset: "ETH".into(),
+            direction: "up".into(),
+            token_id: "tok-eth-48".into(),
+            condition_id: "cond-eth-48".into(),
+            side: Side::Buy,
+            price: dec!(0.48),
+            size: dec!(212),
+            mode: FillPolicy::Maker,
+            internal_key: "hft-84-sim".into(),
+            round_slot: slot,
+            account_id: default_account_id(),
+        };
+        assert!(core.apply_tiered_quant_sizing(
+            &mut coinflip,
+            "elevated_vol_breakout_maker",
+            100,
+            true,
+            now_ms
+        ));
+        // Even with default kelly_scale = 1.0, <=0.70 must stay at 0.45x (212 * 0.45 = 95.40),
+        // then hedge-pair cap (4% of $1020 = 40.80) clamps it further to <= $19.58 notional.
+        assert_eq!(coinflip.size, dec!(95.4));
+        core.clamp_hedge_pair_share_cap(&mut coinflip, "elevated_vol_breakout_maker");
+        assert_eq!(coinflip.size, dec!(40.8));
+
+        let mut high_conf = OrderRequest {
+            strategy: "elevated_vol_breakout_maker".into(),
+            asset: "ETH".into(),
+            direction: "up".into(),
+            token_id: "tok-eth-84".into(),
+            condition_id: "cond-eth-84".into(),
+            side: Side::Buy,
+            price: dec!(0.84),
+            size: dec!(121),
+            mode: FillPolicy::Maker,
+            internal_key: "hft-83-sim".into(),
+            round_slot: slot,
+            account_id: default_account_id(),
+        };
+        assert!(core.apply_tiered_quant_sizing(
+            &mut high_conf,
+            "elevated_vol_breakout_maker",
+            100,
+            true,
+            now_ms
+        ));
+        core.clamp_hedge_pair_share_cap(&mut high_conf, "elevated_vol_breakout_maker");
+
+        let coinflip_notional = coinflip.price * coinflip.size;
+        let high_conf_notional = high_conf.price * high_conf.size;
+        assert!(
+            coinflip_notional < high_conf_notional,
+            "coin-flip 0.48 notional (${coinflip_notional}) must stay strictly smaller than high-confidence 0.84 notional (${high_conf_notional})"
+        );
+    }
+
+    #[test]
+    fn l2_depth_participation_cap_throttles_thin_ask_book_and_preserves_thick_book() {
+        use crate::model::{FillPolicy, Mode, OrderRequest, Side, default_account_id};
+        use rust_decimal_macros::dec;
+
+        let mut core = Core::new(CoreConfig {
+            mode: Mode::Dry,
+            dry_seed_balance: dec!(500),
+            trade_log_path: None,
+            order_log_path: None,
+            position_log_path: None,
+            ..Default::default()
+        });
+        core.set_balance(dec!(500));
+        let now_ms = 1_700_000_200_000_i64;
+        let slot = (now_ms / 300_000) * 300;
+
+        // 1. Thin ask book (20 visible ask shares): 35% cap -> 7.00 shares.
+        core.book_snapshot(
+            "tok-thin",
+            vec![(dec!(0.50), dec!(100))],
+            vec![(dec!(0.52), dec!(20))],
+            now_ms,
+        );
+        let mut thin = OrderRequest {
+            strategy: "late_drift_5m_taker".into(),
+            asset: "BTC".into(),
+            direction: "up".into(),
+            token_id: "tok-thin".into(),
+            condition_id: "cond-thin".into(),
+            side: Side::Buy,
+            price: dec!(0.52),
+            size: dec!(20),
+            mode: FillPolicy::Taker,
+            internal_key: "thin-depth-test".into(),
+            round_slot: slot,
+            account_id: default_account_id(),
+        };
+        assert!(core.apply_tiered_quant_sizing(
+            &mut thin,
+            "late_drift_5m_taker",
+            100,
+            true,
+            now_ms
+        ));
+        assert_eq!(thin.size, dec!(7));
+
+        // 2. Thick ask book (200 visible ask shares): 35% cap = 70 >= 20 -> untouched.
+        core.book_snapshot(
+            "tok-thick",
+            vec![(dec!(0.50), dec!(100))],
+            vec![(dec!(0.52), dec!(200))],
+            now_ms,
+        );
+        let mut thick = OrderRequest {
+            strategy: "late_drift_5m_taker".into(),
+            asset: "BTC".into(),
+            direction: "up".into(),
+            token_id: "tok-thick".into(),
+            condition_id: "cond-thick".into(),
+            side: Side::Buy,
+            price: dec!(0.52),
+            size: dec!(20),
+            mode: FillPolicy::Taker,
+            internal_key: "thick-depth-test".into(),
+            round_slot: slot,
+            account_id: default_account_id(),
+        };
+        assert!(core.apply_tiered_quant_sizing(
+            &mut thick,
+            "late_drift_5m_taker",
+            100,
+            true,
+            now_ms
+        ));
+        assert_eq!(thick.size, dec!(20));
+
+        // 3. No staged book: fail-safe untouched.
+        let mut nobook = OrderRequest {
+            strategy: "late_drift_5m_taker".into(),
+            asset: "BTC".into(),
+            direction: "up".into(),
+            token_id: "tok-none".into(),
+            condition_id: "cond-none".into(),
+            side: Side::Buy,
+            price: dec!(0.52),
+            size: dec!(20),
+            mode: FillPolicy::Taker,
+            internal_key: "nobook-depth-test".into(),
+            round_slot: slot,
+            account_id: default_account_id(),
+        };
+        assert!(core.apply_tiered_quant_sizing(
+            &mut nobook,
+            "late_drift_5m_taker",
+            100,
+            true,
+            now_ms
+        ));
+        assert_eq!(nobook.size, dec!(20));
+    }
+
+    #[test]
+    fn atomic_pair_bulkhead_drops_both_legs_when_combined_notional_exceeds_arbitrage_cap() {
+        use crate::model::{FillPolicy, Mode, OrderRequest, Side, default_account_id};
+        use rust_decimal_macros::dec;
+
+        let mut core = Core::new(CoreConfig {
+            mode: Mode::Dry,
+            dry_seed_balance: dec!(100),
+            trade_log_path: None,
+            order_log_path: None,
+            position_log_path: None,
+            ..Default::default()
+        });
+        core.set_balance(dec!(100));
+        core.set_risk_bulkhead(crate::risk::bulkhead::BulkheadConfig {
+            enabled: true,
+            ..Default::default()
+        })
+        .expect("enable default 4-compartment bulkhead (35% arbitrage cap = $35)");
+
+        // Each leg is $23 ($23 <= $35), but combined pair is $46 (> $35).
+        // filter_atomic_pair_bulkhead must reject BOTH legs atomically.
+        let leg_up = OrderRequest {
+            strategy: "pair_passive_5m_maker".into(),
+            asset: "BTC".into(),
+            direction: "up".into(),
+            token_id: "tok-btc-up".into(),
+            condition_id: "cond-btc-atomic".into(),
+            side: Side::Buy,
+            price: dec!(0.46),
+            size: dec!(50),
+            mode: FillPolicy::Maker,
+            internal_key: "pair-up-atomic".into(),
+            round_slot: 100,
+            account_id: default_account_id(),
+        };
+        let leg_dn = OrderRequest {
+            strategy: "pair_passive_5m_maker".into(),
+            asset: "BTC".into(),
+            direction: "down".into(),
+            token_id: "tok-btc-dn".into(),
+            condition_id: "cond-btc-atomic".into(),
+            side: Side::Buy,
+            price: dec!(0.46),
+            size: dec!(50),
+            mode: FillPolicy::Maker,
+            internal_key: "pair-dn-atomic".into(),
+            round_slot: 100,
+            account_id: default_account_id(),
+        };
+        let mut tokens = vec![
+            ("tok-btc-up".to_string(), leg_up),
+            ("tok-btc-dn".to_string(), leg_dn),
+        ];
+        core.filter_atomic_pair_bulkhead(&mut tokens);
+        assert!(
+            tokens.is_empty(),
+            "combined pair notional ($46 > $35 cap) must drop both legs atomically, remaining: {tokens:?}"
+        );
+    }
+
+    #[test]
+    fn bulkhead_exempts_complementary_hedge_leg_from_arbitrage_cap() {
+        use crate::model::{FillPolicy, Mode, OrderRequest, Side, default_account_id};
+        use rust_decimal_macros::dec;
+
+        let mut core = Core::new(CoreConfig {
+            mode: Mode::Dry,
+            dry_seed_balance: dec!(100),
+            trade_log_path: None,
+            order_log_path: None,
+            position_log_path: None,
+            ..Default::default()
+        });
+        core.set_balance(dec!(100));
+        core.hedge_config.enabled = true;
+        core.set_risk_bulkhead(crate::risk::bulkhead::BulkheadConfig {
+            enabled: true,
+            ..Default::default()
+        })
+        .expect("enable default 4-compartment bulkhead (35% arbitrage cap = $35)");
+
+        let now_ms = 1_700_000_200_000_i64;
+        core.book_snapshot(
+            "tok-eth-up",
+            vec![(dec!(0.45), dec!(100))],
+            vec![(dec!(0.46), dec!(100))],
+            now_ms,
+        );
+        // Leg 1 already filled: 50 shares @ $0.46 = $23.00 open in Arbitrage.
+        core.place(
+            OrderRequest {
+                strategy: "pair_passive_5m_maker".into(),
+                asset: "ETH".into(),
+                direction: "up".into(),
+                token_id: "tok-eth-up".into(),
+                condition_id: "cond-eth-hedge".into(),
+                side: Side::Buy,
+                price: dec!(0.46),
+                size: dec!(50),
+                mode: FillPolicy::Taker,
+                internal_key: "pair-eth-up-open".into(),
+                round_slot: 100,
+                account_id: default_account_id(),
+            },
+            0,
+            now_ms,
+        )
+        .expect("fill leg 1");
+
+        // Complementary DOWN leg ($23.00 -> total $46.00 > $35 cap) must be ADMITTED
+        // via the 15% hedge-reserve exemption so leg 1 is never stranded naked.
+        let comp_leg = OrderRequest {
+            strategy: "pair_passive_5m_maker".into(),
+            asset: "ETH".into(),
+            direction: "down".into(),
+            token_id: "tok-eth-dn".into(),
+            condition_id: "cond-eth-hedge".into(),
+            side: Side::Buy,
+            price: dec!(0.46),
+            size: dec!(50),
+            mode: FillPolicy::Maker,
+            internal_key: "pair-eth-dn-comp".into(),
+            round_slot: 100,
+            account_id: default_account_id(),
+        };
+        assert!(
+            core.check_risk_bulkhead(&comp_leg).is_ok(),
+            "complementary hedge leg must draw on hedge reserve instead of stranding naked leg"
+        );
+    }
+
+    #[test]
+    fn dry_polymarket_enforces_five_share_venue_floor_and_skip_rule() {
+        use crate::model::{FillPolicy, Mode, OrderRequest, Side, default_account_id};
+        use rust_decimal_macros::dec;
+
+        let mut core = Core::new(CoreConfig {
+            mode: Mode::Dry,
+            dry_seed_balance: dec!(50),
+            trade_log_path: None,
+            order_log_path: None,
+            position_log_path: None,
+            ..Default::default()
+        });
+        core.set_balance(dec!(50));
+        core.accounts
+            .set_venue(&default_account_id(), "polymarket", 0)
+            .expect("bind polymarket venue");
+        core.config.auto_exits_enabled = true;
+        core.config.positions.exit.hedge_exit_enabled = true;
+
+        // With $50 equity and 4% complete-set cap ($2 = 2 shares), Dry Polymarket
+        // must still respect the 5-share venue floor just like Live Polymarket.
+        let mut cap_req = OrderRequest {
+            strategy: "reversion_fade_5m_maker".into(),
+            asset: "BTC".into(),
+            direction: "up".into(),
+            token_id: "tok-btc-floor".into(),
+            condition_id: "cond-btc-floor".into(),
+            side: Side::Buy,
+            price: dec!(0.40),
+            size: dec!(10),
+            mode: FillPolicy::Maker,
+            internal_key: "dry-poly-floor".into(),
+            round_slot: 100,
+            account_id: default_account_id(),
+        };
+        core.clamp_hedge_pair_share_cap(&mut cap_req, "reversion_fade_5m_maker");
+        assert_eq!(cap_req.size, dec!(5));
+
+        // When quantitative risk throttles cut a 6-share Dry Polymarket request
+        // below the 5-share floor with combined_scale <= 0.50, skip instead of
+        // rounding back up to 5 shares.
+        let now_ms = 1_700_000_200_000_i64;
+        let slot = (now_ms / 300_000) * 300;
+        let mut skip_req = OrderRequest {
+            strategy: "elevated_vol_breakout_maker".into(),
+            asset: "ETH".into(),
+            direction: "up".into(),
+            token_id: "tok-eth-skip".into(),
+            condition_id: "cond-eth-skip".into(),
+            side: Side::Buy,
+            price: dec!(0.48),
+            size: dec!(6),
+            mode: FillPolicy::Maker,
+            internal_key: "dry-poly-skip".into(),
+            round_slot: slot,
+            account_id: default_account_id(),
+        };
+        assert!(
+            !core.apply_tiered_quant_sizing(
+                &mut skip_req,
+                "elevated_vol_breakout_maker",
+                100,
+                true,
+                now_ms
+            ),
+            "Dry Polymarket must skip orders throttled to <= 50% below the 5-share floor"
         );
     }
 }

@@ -164,10 +164,10 @@ mod notify_loader;
 // modules (`crate::position_db` / `crate::strategy_state`) so the bin and
 // any embedded reader share ONE name song.
 use bin_support::boot::{
-    EnvVars, builtin_registry, daily_loss_path_for, default_position_log_for, default_socket,
-    default_strategy_state_for, parse_args, parse_strategy_limits, parse_virtual_limits,
-    resolve_event_archive, resolved_policy_path, risk_state_path_for, round_duration_source_from,
-    run_net_check,
+    EnvVars, backtest_auto_route_conflict, builtin_registry, daily_loss_path_for,
+    default_position_log_for, default_socket, default_strategy_state_for, parse_args,
+    parse_strategy_limits, parse_virtual_limits, resolve_event_archive, resolved_policy_path,
+    risk_state_path_for, round_duration_source_from, run_net_check,
 };
 use bin_support::subcommands::{
     run_backtest, run_blueprint_compile, run_mode_backtest, run_regime_eval, run_replay,
@@ -980,6 +980,10 @@ async fn async_main(
     }
 
     if let Some(path) = &args.backtest {
+        if let Some(why) = backtest_auto_route_conflict(args.auto_route, &args.enable_strategy) {
+            eprintln!("blitzkrieg-core: {why}");
+            std::process::exit(2);
+        }
         // #203: install the counterfactual fee schedule BEFORE the core is built,
         // so every fill the replay charges is priced under it. Set-once: a failed
         // install means a schedule was already chosen, which cannot happen here
@@ -1102,7 +1106,7 @@ async fn async_main(
     config.low_spec_mode = host_profile.profile.is_low_spec();
     config.performance = perf.clone();
     let effective_tick_ms = args.tick_ms.max(perf.housekeeping_tick_ms);
-    let mut shed: Vec<&'static str> = Vec::new();
+    let mut shed: Vec<String> = Vec::new();
     if !perf.enable_event_archive
         && args.event_archive.is_none()
         && config.event_archive_path.is_some()
@@ -1111,34 +1115,35 @@ async fn async_main(
         config.event_archive_max_mb = 0;
         config.event_archive_rotate_mb = 0;
         config.event_archive_min_free_mb = 0;
-        shed.push("event_archive=off");
+        shed.push("event_archive=off".to_string());
     }
     if !perf.enable_near_miss && args.near_miss_path.is_none() && config.near_miss_path.is_some() {
         config.near_miss_path = None;
-        shed.push("near_miss=off");
+        shed.push("near_miss=off".to_string());
     }
     if !perf.enable_shadow_engine && !args.shadow_evolution {
         config.shadow_evolution_enabled = false;
-        shed.push("shadow_engine=off");
+        shed.push("shadow_engine=off".to_string());
     }
     if !perf.enable_ml_inference {
-        shed.push("ml_inference=off");
+        shed.push("ml_inference=off".to_string());
     }
     if !perf.enable_kline_preview {
-        shed.push("kline_preview=off");
+        shed.push("kline_preview=off".to_string());
     }
     if config.audit_interval_sec > 0 && config.audit_interval_sec < perf.audit_interval_sec {
         config.audit_interval_sec = perf.audit_interval_sec;
-        shed.push("audit=60s");
+        shed.push(format!("audit={}s", perf.audit_interval_sec));
     }
     if effective_tick_ms != args.tick_ms {
-        shed.push("tick_floor=50ms");
+        shed.push(format!("tick_floor={effective_tick_ms}ms"));
     }
     if host_profile.profile.is_low_spec() {
         eprintln!(
             "blitzkrieg-core: WARNING low-spec host detected (source={}, cpu={} ram={}MB) — \
              Elastic Low-Spec Mode active [{}]; ui_cache={}ms log={} db_pool={} blocking_threads={}; \
-             trading/OME/exits/risk/ledger unchanged (override: BK_RESOURCE_PROFILE=standard)",
+             trading hot path identical to standard (book_coalesce={}ms eval_min={}ms tick={}ms, \
+             OME/exits/risk/ledger unchanged; override: BK_RESOURCE_PROFILE=standard)",
             host_profile.source,
             host_profile.resources.cpu_cores,
             host_profile.resources.ram_mb,
@@ -1146,17 +1151,23 @@ async fn async_main(
             perf.ui_polling_interval_ms,
             perf.log_level,
             perf.max_db_connections,
-            perf.max_blocking_threads
+            perf.max_blocking_threads,
+            perf.book_coalesce_ms,
+            perf.eval_min_interval_ms,
+            effective_tick_ms
         );
     } else {
         eprintln!(
             "blitzkrieg-core: resource profile=standard (source={}, cpu={} ram={}MB, \
-             ui_cache={}ms, blocking_threads={})",
+             ui_cache={}ms, blocking_threads={}, book_coalesce={}ms, eval_min={}ms, tick={}ms)",
             host_profile.source,
             host_profile.resources.cpu_cores,
             host_profile.resources.ram_mb,
             perf.ui_polling_interval_ms,
-            perf.max_blocking_threads
+            perf.max_blocking_threads,
+            perf.book_coalesce_ms,
+            perf.eval_min_interval_ms,
+            effective_tick_ms
         );
     }
 

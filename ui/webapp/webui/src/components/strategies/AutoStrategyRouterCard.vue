@@ -21,6 +21,10 @@ import Button from '@/components/ui/button/Button.vue'
 import Switch from '@/components/ui/switch/Switch.vue'
 import RollingNumber from '@/components/ui/roll/RollingNumber.vue'
 
+const props = defineProps<{
+  refreshSeq?: number
+}>()
+
 const store = usePanelStore()
 
 const status = ref<StrategyAutoRouteStatusDoc | null>(null)
@@ -121,6 +125,16 @@ const regimeMeta = computed(() => {
         : '系统已识别到极端恐慌，但自动路由开关已关闭 —— 建议立刻开启以自动保护本金。',
     }
   }
+  if (r === 'unsure') {
+    return {
+      label: '信号不明 / 空仓观望 · Unsure',
+      badge: 'gold' as const,
+      barColor: 'var(--primary)',
+      summary: status.value.enabled
+        ? '当前市场结构不清晰，智能路由已主动暂停新开仓分配（持仓平仓与止损不受影响），待信号恢复清晰后自动切回策略。'
+        : '当前市场结构不清晰，自动路由未开启 —— 策略按手动配置运行。',
+    }
+  }
   if (r === 'low_liquidity') {
     return {
       label: '低流动性 / 高波动 · Low_Liquidity',
@@ -189,9 +203,79 @@ const patternMetricChips = computed(() => {
   ]
 })
 
+function formatFilteredReason(reason: string): string {
+  switch (reason) {
+    case 'lifecycle_retired':
+      return '生命周期已退役'
+    case 'toxic_paused':
+      return '逆向毒流暂避'
+    case 'liquidity_cliff':
+      return '流动性悬崖保护'
+    default:
+      return reason
+  }
+}
+
 const recommendedStrategies = computed(() =>
   (status.value?.recommendedStrategies ?? []).filter((name) => isOrdinaryStrategy(name)),
 )
+
+const hedgeOnlyRecommended = computed(() =>
+  (status.value?.recommendedStrategies ?? []).filter((name) => !isOrdinaryStrategy(name)),
+)
+
+const filteredOrdinaryStrategies = computed(() =>
+  (status.value?.filteredStrategies ?? [])
+    .filter((item) => isOrdinaryStrategy(item.strategy))
+    .map((item) => ({
+      strategy: item.strategy,
+      reason: item.reason,
+      label: formatFilteredReason(item.reason),
+      detail: item.detail ?? '',
+    })),
+)
+
+const emptyAllocationNotice = computed(() => {
+  if (!status.value || recommendedStrategies.value.length > 0) return null
+  const warnBoxClass = 'border-primary/40 bg-primary/5 text-fg'
+  const mutedBoxClass = 'border-line/70 bg-panel/50 text-muted-fg'
+  if (filteredOrdinaryStrategies.value.length > 0) {
+    const hasRetired = filteredOrdinaryStrategies.value.some(
+      (item) => item.reason === 'lifecycle_retired',
+    )
+    const hasCliff = filteredOrdinaryStrategies.value.some(
+      (item) => item.reason === 'liquidity_cliff',
+    )
+    return {
+      title: '当前行情下普通策略均已被风控过滤（暂未分配）',
+      hint: hasRetired
+        ? '存在处于墓地黑名单中的策略，可在下方「策略墓地 / 黑名单」卡片中移出恢复或关闭墓地机制，也可在设置页执行「重置交易环境」。'
+        : hasCliff
+          ? '盘口深度短时骤降，流动性恢复后将自动重新分配策略。'
+          : '策略暂因逆向毒流保护被过滤，待冷却窗口结束后将自动重新分配。',
+      boxClass: warnBoxClass,
+    }
+  }
+  if (status.value.regime === 'unsure') {
+    return {
+      title: '当前市场结构不明（Unsure），智能路由已主动空仓观望',
+      hint: '待现货波动与盘口结构恢复清晰后将自动恢复分配策略。',
+      boxClass: mutedBoxClass,
+    }
+  }
+  if (hedgeOnlyRecommended.value.length > 0) {
+    return {
+      title: '当前行情仅分配了对冲类策略（普通策略暂未分配）',
+      hint: '请前往「对冲模式」页面查看当前生效的对冲策略。',
+      boxClass: mutedBoxClass,
+    }
+  }
+  return {
+    title: '当前行情下暂无匹配的已安装普通策略',
+    hint: '请确认普通策略包已加载且与当前交易场馆兼容。',
+    boxClass: mutedBoxClass,
+  }
+})
 
 const topVariants = computed(() =>
   (status.value?.topVariants ?? []).filter((v) => isOrdinaryStrategy(v.strategy)).slice(0, 3),
@@ -218,12 +302,19 @@ watch(
     void refresh(true)
   },
 )
+
+watch(
+  () => props.refreshSeq,
+  () => {
+    void refresh(true)
+  },
+)
 </script>
 
 <template>
   <Card class="mb-3.5" dense>
-    <div class="flex flex-wrap items-start justify-between gap-3">
-      <div class="min-w-0 flex-1">
+    <div class="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-start sm:justify-between">
+      <div class="min-w-0 sm:flex-1">
         <div class="flex flex-wrap items-center gap-2">
           <Sparkles class="size-4 shrink-0 text-primary" />
           <span class="text-[14px] font-semibold tracking-tight">自动选择合适策略进行交易</span>
@@ -239,7 +330,7 @@ watch(
         </p>
       </div>
 
-      <div class="flex shrink-0 items-center gap-2.5">
+      <div class="flex shrink-0 items-center justify-between gap-2.5 sm:justify-start">
         <span class="text-[12px]" :class="loadError && !status ? 'text-down' : 'text-muted-fg'">
           {{ switchLabel }}
         </span>
@@ -252,15 +343,15 @@ watch(
       </div>
     </div>
 
-    <div class="mt-3 grid gap-3 lg:grid-cols-3">
+    <div class="mt-3 grid min-w-0 gap-3 lg:grid-cols-3">
       <!-- 信心指数与实时路由决策 -->
-      <div class="rounded-md border border-line bg-panel-2/60 p-3 lg:col-span-2">
-        <div class="flex items-center justify-between gap-2 text-[12px]">
-          <span class="inline-flex items-center gap-1.5 font-medium">
-            <Activity class="size-3.5 text-primary" />
-            市场信心指数（Confidence Index）
+      <div class="min-w-0 overflow-hidden rounded-md border border-line bg-panel-2/60 p-3 lg:col-span-2">
+        <div class="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+          <span class="inline-flex min-w-0 items-center gap-1.5 font-medium">
+            <Activity class="size-3.5 shrink-0 text-primary" />
+            <span class="truncate">市场信心指数（Confidence Index）</span>
           </span>
-          <span class="num font-semibold">
+          <span class="num shrink-0 font-semibold">
             <template v-if="confidencePct !== null">
               <RollingNumber :value="confidencePct" /> / 100
             </template>
@@ -285,9 +376,9 @@ watch(
             class="mt-0.5 size-3.5 shrink-0 text-down"
           />
           <Zap v-else class="mt-0.5 size-3.5 shrink-0 text-primary" />
-          <div class="min-w-0">
+          <div class="min-w-0 flex-1 break-words">
             <div>{{ regimeMeta.summary }}</div>
-            <div v-if="status?.reason" class="mt-1 font-mono text-[11px] text-muted-fg">
+            <div v-if="status?.reason" class="mt-1 break-all font-mono text-[11px] text-muted-fg">
               触发依据：{{ status.reason }}
             </div>
           </div>
@@ -321,27 +412,64 @@ watch(
             v-for="name in recommendedStrategies"
             :key="name"
             variant="outline"
-            class="font-mono text-[11px]"
+            class="max-w-full break-all font-mono text-[11px]"
           >
             {{ name }}
+          </Badge>
+        </div>
+        <div
+          v-else-if="emptyAllocationNotice"
+          class="mt-2.5 rounded border px-2.5 py-2 text-[11px]"
+          :class="emptyAllocationNotice.boxClass"
+        >
+          <div class="font-medium">{{ emptyAllocationNotice.title }}</div>
+          <div class="mt-0.5 text-muted-fg">{{ emptyAllocationNotice.hint }}</div>
+          <div
+            v-if="filteredOrdinaryStrategies.length"
+            class="mt-1.5 flex flex-wrap items-center gap-1.5"
+          >
+            <Badge
+              v-for="item in filteredOrdinaryStrategies"
+              :key="`${item.strategy}-${item.reason}`"
+              variant="outline"
+              class="max-w-full break-all font-mono text-[11px]"
+              :title="item.detail || item.reason"
+            >
+              {{ item.strategy }} · {{ item.label }}
+            </Badge>
+          </div>
+        </div>
+        <div
+          v-if="recommendedStrategies.length && filteredOrdinaryStrategies.length"
+          class="mt-2 flex flex-wrap items-center gap-1.5"
+        >
+          <span class="text-[11px] text-faint-fg">已过滤策略：</span>
+          <Badge
+            v-for="item in filteredOrdinaryStrategies"
+            :key="`${item.strategy}-${item.reason}`"
+            variant="outline"
+            class="max-w-full break-all font-mono text-[11px] text-muted-fg"
+            :title="item.detail || item.reason"
+          >
+            {{ item.strategy }} · {{ item.label }}
           </Badge>
         </div>
       </div>
 
       <!-- 影子榜：后台最强变体 -->
-      <div class="flex flex-col justify-between rounded-md border border-line bg-panel-2/60 p-3">
-        <div>
-          <div class="flex items-center justify-between gap-2">
+      <div class="flex min-w-0 flex-col justify-between overflow-hidden rounded-md border border-line bg-panel-2/60 p-3">
+        <div class="min-w-0">
+          <div class="flex flex-wrap items-center justify-between gap-2">
             <span class="text-[12px] font-medium">影子榜（后台最强变体）</span>
-            <Button variant="ghost" size="sm" @click="openEvolution">查看进化</Button>
+            <Button variant="ghost" size="sm" class="shrink-0" @click="openEvolution">查看进化</Button>
           </div>
-          <div v-if="topVariants.length" class="mt-2 space-y-1.5">
+          <div v-if="topVariants.length" class="mt-2 space-y-2">
             <div
               v-for="v in topVariants"
               :key="`${v.strategy}-${v.id}`"
-              class="flex items-center justify-between gap-2 text-[11px]"
+              class="flex min-w-0 flex-col gap-0.5 text-[11px] sm:flex-row sm:items-center sm:justify-between sm:gap-2"
             >
-              <span class="truncate font-mono text-fg" :title="`${v.strategy} · ${v.label}`">
+              <span class="min-w-0 truncate font-mono text-fg" :title="`${v.strategy} · ${v.label}`">
                 {{ v.strategy }}
                 <span class="text-faint-fg">({{ v.isBaseline ? '基线' : v.label }})</span>
               </span>

@@ -20,9 +20,75 @@ impl Core {
         if self.account_risk_db.is_some() {
             return Ok(());
         }
-        let db = crate::risk::account_store::AccountRiskDb::open(path)
+        let path_buf = path.into();
+        if self.store.is_none() {
+            let sqlite = crate::store::SqliteStore::open(&path_buf)
+                .map_err(|e| format!("account risk store open failed: {e}"))?;
+            let db = sqlite.risk_db().clone();
+            self.store = Some(std::sync::Arc::new(sqlite));
+            self.install_risk_db(db)?;
+            return Ok(());
+        }
+        let db = crate::risk::account_store::AccountRiskDb::open(path_buf)
             .map_err(|e| format!("account risk store open failed: {e}"))?;
         self.install_risk_db(db)
+    }
+
+    /// Seed the embedded canonical deployment baseline once per version on
+    /// production server boot, then overlay the freshly seeded rows into memory.
+    pub fn apply_canonical_baseline_on_boot(&mut self) {
+        if self.replay_sched() {
+            return;
+        }
+        let (Some(store), Some(db)) = (self.store.as_deref(), self.account_risk_db.clone()) else {
+            return;
+        };
+        let default_id = crate::model::default_account_id();
+        let existing = match db.load_settings() {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(
+                    target: "risk",
+                    account = %default_id,
+                    error = %e,
+                    "canonical deployment baseline skipped: failed to read account_settings"
+                );
+                return;
+            }
+        };
+        match crate::canonical_baseline::seed_canonical_baseline_into_store(
+            store,
+            existing.get(default_id.as_str()),
+            default_id.as_str(),
+        ) {
+            Ok(true) => {
+                tracing::info!(
+                    target: "risk",
+                    account = %default_id,
+                    "seeded canonical deployment baseline into account_settings"
+                );
+                if let Err(e) = self.overlay_account_settings_from_db(&db) {
+                    tracing::warn!(
+                        target: "risk",
+                        account = %default_id,
+                        error = %e,
+                        "canonical deployment baseline reload failed"
+                    );
+                }
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!(
+                target: "risk",
+                account = %default_id,
+                error = %e,
+                "canonical deployment baseline seed failed — continuing with existing db settings"
+            ),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn detach_store_for_test(&mut self) {
+        self.store = None;
     }
 
     /// 把一个已打开的 `AccountRiskDb` 安装进核心：风控行、退出纪律、账户
@@ -117,7 +183,24 @@ impl Core {
                     match serde_json::from_str::<crate::lifecycle_gate::LifecyclePersistenceState>(
                         raw,
                     ) {
-                        Ok(state) => self.lifecycle_registry.import_persistence_state(state),
+                        Ok(state) => {
+                            let raw_archived_len = state.archived.len();
+                            let raw_degraded_len = state.degraded_since_ms.len();
+                            self.lifecycle_registry.import_persistence_state(state);
+                            let purged = self.lifecycle_registry.purge_canonical_auto_retirements();
+                            let cleaned = self.lifecycle_registry.export_persistence_state();
+                            let shrunk = cleaned.archived.len() < raw_archived_len
+                                || cleaned.degraded_since_ms.len() < raw_degraded_len;
+                            if purged > 0 || shrunk {
+                                tracing::info!(
+                                    target: "risk",
+                                    purged,
+                                    remaining_archived = cleaned.archived.len(),
+                                    "lifecycle_graveyard: cleaned legacy canonical auto-retirements and duplicate records on boot"
+                                );
+                                self.persist_lifecycle_state();
+                            }
+                        }
                         Err(e) => tracing::warn!(
                             error = %e,
                             "account_settings lifecycle graveyard JSON is invalid — starting empty"
@@ -139,6 +222,47 @@ impl Core {
                         Err(e) => tracing::warn!(
                             error = %e,
                             "account_settings maker markout JSON is invalid — starting empty"
+                        ),
+                    }
+                }
+                if let Some(raw) = keys.get(crate::service::slow_mm_control::SLOW_MM_CONFIG_SETTING)
+                {
+                    match serde_json::from_str::<crate::slow_mm::SlowMmPersistedConfig>(raw) {
+                        Ok(persisted) => {
+                            let clean = persisted.sanitized();
+                            self.slow_mm = crate::slow_mm::SlowMmShadowManager::from_persisted(
+                                clean,
+                                now_ms(),
+                            );
+                        }
+                        Err(e) => tracing::warn!(
+                            error = %e,
+                            "account_settings slow_mm config JSON is invalid — keeping boot fallback"
+                        ),
+                    }
+                }
+                if let Some(raw) = keys.get(crate::service::hedge_config::HEDGE_CONFIG_SETTING) {
+                    match serde_json::from_str::<crate::service::HedgeConfig>(raw) {
+                        Ok(cfg) => {
+                            self.hedge_regime_guard
+                                .set_config(cfg.regime_gate_enabled, cfg.regime_cooldown_sec);
+                            self.hedge_config = cfg;
+                        }
+                        Err(e) => tracing::warn!(
+                            error = %e,
+                            "account_settings hedge config JSON is invalid — keeping boot fallback"
+                        ),
+                    }
+                }
+                if let Some(raw) = keys.get(crate::service::extensions::ENABLED_EXTENSIONS_SETTING)
+                {
+                    match serde_json::from_str::<Vec<String>>(raw) {
+                        Ok(list) => {
+                            self.persisted_enabled_extensions = list;
+                        }
+                        Err(e) => tracing::warn!(
+                            error = %e,
+                            "account_settings enabled extensions JSON is invalid — starting empty"
                         ),
                     }
                 }
@@ -374,6 +498,22 @@ impl Core {
                 }
             }
         }
+        // Align SpotPanicGuard's process-level auto-route flag with persisted
+        // per-account `strategy.auto_route` rows so disabling auto-route
+        // survives process restarts without stale `true` defaults.
+        let any_auto_route_on = self.accounts.account_list().into_iter().any(|acc| {
+            settings
+                .get(acc.id.as_str())
+                .and_then(|m| m.get(crate::risk::account_store::AUTO_ROUTE_SETTING))
+                .map(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "on" | "yes"
+                    )
+                })
+                .unwrap_or(true)
+        });
+        self.spot_panic_guard.set_auto_route(any_auto_route_on);
         Ok(())
     }
 

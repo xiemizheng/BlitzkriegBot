@@ -36,13 +36,20 @@ use rust_decimal::prelude::ToPrimitive;
 use rust_decimal_macros::dec;
 use std::collections::{HashMap, HashSet, VecDeque};
 
+pub mod contract;
 pub mod high_conviction;
 pub mod pattern;
+pub mod policy;
+pub use contract::{RegimeFeatureSnapshot, micro_vol_thresholds_monotonic};
 pub use high_conviction::{
     HighConvictionConfig, HighConvictionInput, HighConvictionVerdict, LiquidityCliffGuard,
     evaluate_high_conviction,
 };
 pub use pattern::{MarketPattern, MarketPatternMetrics, MarketPatternSnapshot};
+pub use policy::{
+    HIGH_VOL_ALLOWED_STRATEGIES, HIGH_VOL_WEIGHT_CAP, PATTERN_POLICY, PatternPolicySpec,
+    pattern_policy_for, pattern_size_weight, strategy_allowed_in_pattern,
+};
 
 pub const DEFAULT_ANCHOR_ASSET: &str = "BTC";
 pub const DEFAULT_PANIC_1M_DROP_PCT: Decimal = dec!(2.0);
@@ -116,9 +123,19 @@ pub const SMART_ROUTE_EARLY_HIGH_PRICE_CAP: Decimal = dec!(0.93);
 pub const SMART_ROUTE_LATE_LOCKIN_SEC: i64 = 45;
 /// Maximum live bid-ask spread allowed for Smart-Routed high-probability directional entries.
 pub const SMART_ROUTE_MAX_SPREAD: Decimal = dec!(0.02);
+/// Maximum live bid-ask spread allowed for Smart-Routed core-band (`<= 0.65`)
+/// directional opening BUYs (`4c`); wider spreads indicate a vacuum book where
+/// 200ms RTT execution bleeds expectancy.
+pub const SMART_ROUTE_DIRECTIONAL_MAX_SPREAD: Decimal = dec!(0.04);
+/// Minimum resting L2 bid notional (USD) required on the target token book for
+/// Smart-Routed directional openings so protective exits have real depth.
+pub const SMART_ROUTE_MIN_L2_BID_DEPTH_USD: Decimal = dec!(15);
 /// Maximum L2 depth-walk VWAP impact (`walk_vwap - best_ask`) allowed when
 /// upgrading a Smart-Routed Maker BUY to immediate Taker execution.
 pub const SMART_ROUTE_MAX_IMPACT: Decimal = dec!(0.01);
+/// Maximum L2 ask-side VWAP impact (`walk_vwap - best_ask`) allowed for
+/// Smart-Routed Taker directional entries (`2c`).
+pub const SMART_ROUTE_DIRECTIONAL_MAX_IMPACT: Decimal = dec!(0.02);
 /// Top-N L2 Order-Book Imbalance threshold (`<= -0.60`, i.e., >=4:1 ask/bid
 /// wall) below which Smart-Route refuses to pay spread to cross as Taker and
 /// Fractional Kelly caps upward sizing tilt at `<= 1.0x`.
@@ -126,6 +143,9 @@ pub const SMART_ROUTE_ADVERSE_OBI_FLOOR: Decimal = dec!(-0.60);
 /// Extreme top-N L2 Order-Book Imbalance threshold (`<= -0.75`, i.e., >=7:1
 /// ask wall) that applies a `0.75x` microstructure caution multiplier to buys.
 pub const SMART_ROUTE_SEVERE_OBI_FLOOR: Decimal = dec!(-0.75);
+/// Hard-block L2 Order-Book Imbalance threshold (`<= -0.80`, i.e., >=9:1 ask
+/// wall) refusing non-contrarian directional opening BUYs into a liquidation wall.
+pub const SMART_ROUTE_HARD_ADVERSE_OBI_FLOOR: Decimal = dec!(-0.80);
 /// Number of top L2 levels per side used to compute Order-Book Imbalance.
 pub const L2_OBI_TOP_LEVELS: usize = 3;
 /// Minimum signed 5s spot return (bps) required so we never enter into an active reversal.
@@ -135,6 +155,27 @@ const SMART_ROUTE_MIN_60S_RETURN_BPS: f64 = -15.0;
 /// Minimum bps displacement vs round open to count an asset's directional vote
 /// or a whipsaw sign flip.
 const SMART_ROUTE_SIGN_DEADBAND_BPS: f64 = 2.0;
+/// Maximum same-round sign flips (`>= 2 bps` across round open) permitted
+/// before non-contrarian directional opening BUYs are vetoed as whipsaw chop.
+pub const SMART_ROUTE_MAX_WHIPSAW_FLIPS: u32 = 3;
+/// Minimum tracked crypto spot feeds required before zero-consensus
+/// directional veto fires (`tracked >= 3 && aligned == 0`).
+pub const SMART_ROUTE_MIN_CONSENSUS_TRACKED: usize = 3;
+
+/// Default maximum ratio of rolling Taker fees to gross profit before the
+/// Maker-First circuit breaker halts non-exit Maker->Taker upgrades.
+pub const DEFAULT_SMART_ROUTE_TAKER_FEE_BUDGET_RATIO: Decimal = dec!(0.35);
+
+/// Minimum verified Taker-entry trades required before evaluating the rolling
+/// Taker fee budget circuit breaker.
+pub const SMART_ROUTE_TAKER_FEE_BUDGET_MIN_TRADES: usize = 6;
+
+/// Rolling window of recent verified Taker-entry trades checked per strategy.
+pub const SMART_ROUTE_TAKER_FEE_BUDGET_WINDOW: usize = 20;
+
+/// Minimum remaining payoff upside multiple over per-share Taker execution
+/// drag (`fee + expected_slippage + impact`) required to justify crossing.
+pub const SMART_ROUTE_TAKER_MIN_UPSIDE_DRAG_MULT: Decimal = dec!(2);
 const MAX_ROUND_ANCHORS_PER_ASSET: usize = 8;
 const BID_DRAIN_WINDOW_MS: i64 = 15_000;
 const BID_DRAIN_OPEN_WARMUP_MS: i64 = 20_000;
@@ -210,6 +251,8 @@ pub struct SpotPanicConfig {
     pub us_session_floor_elevated: bool,
     pub high_vol_max_entry_px: Decimal,
     pub smart_route_max_entry_px: Decimal,
+    /// Rolling Taker fee-to-gross-profit ceiling (<= 0 disables the breaker).
+    pub smart_route_taker_fee_budget_ratio: Decimal,
     pub expiry_exempt_secs: i64,
     pub early_entry_cutoff_secs: i64,
     pub early_entry_size_scale: Decimal,
@@ -224,21 +267,10 @@ pub struct SpotPanicConfig {
 
 impl Default for SpotPanicConfig {
     fn default() -> Self {
-        let mut exempt_strategies = HashSet::new();
-        for s in [
-            // 5 canonical Panic makers (asset-agnostic)
-            "panic_crush_5m_maker",
-            "panic_dual_5m_maker",
-            "panic_mom_5m_maker",
-            "panic_rebound_5m_maker",
-            "panic_lockin_5m_maker",
-            // 3 canonical directionless pair-discount merge collectors
-            "pair_tight_5m_maker",
-            "pair_mid_5m_maker",
-            "pair_passive_5m_maker",
-        ] {
-            exempt_strategies.insert(s.to_string());
-        }
+        // Fail-closed during macro Panic: all 5 `panic_*` and 3 `pair_*` strategies
+        // were pruned after the full SQLite empirical audit (#799). Operators may
+        // still opt in explicitly via `BK_SPOT_PANIC_EXEMPT_STRATEGIES`.
+        let exempt_strategies = HashSet::new();
         Self {
             enabled: true,
             auto_route: true,
@@ -257,6 +289,7 @@ impl Default for SpotPanicConfig {
             us_session_floor_elevated: true,
             high_vol_max_entry_px: DEFAULT_HIGH_VOL_MAX_ENTRY_PX,
             smart_route_max_entry_px: DEFAULT_SMART_ROUTE_MAX_ENTRY_PX,
+            smart_route_taker_fee_budget_ratio: DEFAULT_SMART_ROUTE_TAKER_FEE_BUDGET_RATIO,
             expiry_exempt_secs: DEFAULT_EXPIRY_EXEMPT_SECS,
             early_entry_cutoff_secs: DEFAULT_EARLY_ENTRY_CUTOFF_SECS,
             early_entry_size_scale: DEFAULT_EARLY_ENTRY_SIZE_SCALE,
@@ -360,6 +393,12 @@ impl SpotPanicConfig {
             && v >= Decimal::ZERO
         {
             cfg.smart_route_max_entry_px = v;
+        }
+        if let Some(raw) = lookup("BK_SMART_ROUTE_TAKER_FEE_BUDGET_RATIO")
+            && let Ok(v) = raw.trim().parse::<Decimal>()
+            && v >= Decimal::ZERO
+        {
+            cfg.smart_route_taker_fee_budget_ratio = v;
         }
         if let Some(v) = lookup("BK_SPOT_PANIC_EXPIRY_EXEMPT_SEC")
             .and_then(|s| s.trim().parse::<i64>().ok())
@@ -476,6 +515,9 @@ pub struct SpotPanicGuard {
     last_reason: String,
     panic_until_ms: i64,
     elevated_until_ms: i64,
+    micro_vol_elevated_until_ms: i64,
+    last_micro_vol_tier: MicroVolTier,
+    micro_vol_tier_changed: bool,
     drain_pending: bool,
     pending_transitions: VecDeque<SpotPanicTransition>,
     liquidity_cliff: LiquidityCliffGuard,
@@ -509,6 +551,9 @@ impl SpotPanicGuard {
             last_reason: String::new(),
             panic_until_ms: 0,
             elevated_until_ms: 0,
+            micro_vol_elevated_until_ms: 0,
+            last_micro_vol_tier: MicroVolTier::Calm,
+            micro_vol_tier_changed: false,
             drain_pending: false,
             pending_transitions: VecDeque::new(),
             liquidity_cliff: LiquidityCliffGuard::default(),
@@ -548,6 +593,10 @@ impl SpotPanicGuard {
 
     pub fn last_reason(&self) -> &str {
         &self.last_reason
+    }
+
+    pub fn smart_route_taker_fee_budget_ratio(&self) -> Decimal {
+        self.cfg.smart_route_taker_fee_budget_ratio
     }
 
     pub fn elevated_size_scale(&self) -> Decimal {
@@ -707,90 +756,51 @@ impl SpotPanicGuard {
         self.eligible_pool_for_regime()
     }
 
-    /// Canonical asset-agnostic strategy pool routed by regime:
-    /// - 9 canonical 5m high-vol Makers (4 Elevated / 5 Panic)
-    /// - 3 empirically verified +EV core directional strategies
-    ///   (`reversion_fade_5m_maker`, `squeeze_fade_5m_maker`, `obi_pressure_5m_maker`);
-    ///   all 8 pruned negative-EV strategies remain in `managed_strategies()` so
-    ///   `auto-route` actively disables them
-    /// - 3 canonical directionless pair-discount merge collectors (`pair_*_5m_maker`)
+    /// Canonical asset-agnostic strategy pool routed by macro regime (#799 / #803 / #808 / v0.4.6 HF):
+    /// 7 empirically verified +EV, high-WR, low-correlation Maker strategies
+    /// (keeps orthogonal `obi_velocity_5m_maker` from #833 and removes
+    /// `vol_squeeze_5m_maker` from default auto-routing after 45.77h A/B showed
+    /// it cannibalized `ask_exhaustion_5m_maker` even as True Maker).
+    /// - `Normal` / `Elevated`: all 7 active winners (high-vol/panic makers self-gate on vol60/drop25;
+    /// - `Normal` / `Elevated`: returns the full 11-strategy canonical orthogonal Maker
+    ///   universe before microstructure pattern and causal 3-minute micro-volatility
+    ///   filtering in `pattern.rs`.
+    /// - `Panic`: empty pool (fail-closed).
+    /// - `Unsure`: empty pool (fail-closed).
     pub fn eligible_pool_for_regime(&self) -> Vec<&'static str> {
         match self.level() {
-            SpotPanicLevel::Normal => vec![
-                // 3 empirically verified +EV core directional strategies
-                "reversion_fade_5m_maker",
-                "squeeze_fade_5m_maker",
-                "obi_pressure_5m_maker",
-                // 3 canonical Pair-Discount merge collectors
-                "pair_tight_5m_maker",
-                "pair_mid_5m_maker",
-                "pair_passive_5m_maker",
-            ],
-            SpotPanicLevel::Elevated => vec![
-                // 4 canonical Elevated makers
-                "elevated_dual_5m_maker",
-                "elevated_mom_5m_maker",
-                "elevated_agree_5m_maker",
-                "elevated_snr_5m_maker",
-                // 3 empirically verified +EV core directional strategies
-                "reversion_fade_5m_maker",
-                "squeeze_fade_5m_maker",
-                "obi_pressure_5m_maker",
-                // 3 canonical Pair-Discount merge collectors
-                "pair_tight_5m_maker",
-                "pair_mid_5m_maker",
-                "pair_passive_5m_maker",
-            ],
-            SpotPanicLevel::Panic => vec![
-                // 5 canonical Panic makers
-                "panic_crush_5m_maker",
-                "panic_dual_5m_maker",
-                "panic_mom_5m_maker",
-                "panic_rebound_5m_maker",
-                "panic_lockin_5m_maker",
-                // 3 canonical Pair-Discount merge collectors
-                "pair_tight_5m_maker",
-                "pair_mid_5m_maker",
-                "pair_passive_5m_maker",
-            ],
-            // Fail-closed: never force a strategy pick when regime is unsure.
-            SpotPanicLevel::Unsure => Vec::new(),
+            SpotPanicLevel::Normal | SpotPanicLevel::Elevated => {
+                Self::CANONICAL_MANAGED_STRATEGIES.to_vec()
+            }
+            // Fail-closed in macro Panic and Unsure: hold flat, never force negative-EV picks.
+            SpotPanicLevel::Panic | SpotPanicLevel::Unsure => Vec::new(),
         }
     }
 
+    /// Full universe of canonical built-in strategies managed by automatic regime routing.
+    /// 11 verified orthogonal Maker strategies in `user_layer/strategies_lua/`.
+    pub const CANONICAL_MANAGED_STRATEGIES: &'static [&'static str] = &[
+        "vol_squeeze_5m_maker",
+        "obi_pressure_5m_maker",
+        "obi_pressure_5m_passive_maker",
+        "obi_velocity_5m_maker",
+        "obi_velocity_5m_passive_maker",
+        "volatile_obi_reversion_5m_maker",
+        "ask_exhaustion_5m_maker",
+        "elevated_vol_breakout_maker",
+        "elevated_range_expand_maker",
+        "mined_panic_flight_winner_g1_1",
+        "mined_passive_panic_vacuum",
+    ];
+
     /// Full universe of canonical strategies managed by automatic regime routing.
     pub fn managed_strategies(&self) -> &'static [&'static str] {
-        &[
-            // 4 canonical Elevated makers
-            "elevated_dual_5m_maker",
-            "elevated_mom_5m_maker",
-            "elevated_agree_5m_maker",
-            "elevated_snr_5m_maker",
-            // 5 canonical Panic makers
-            "panic_crush_5m_maker",
-            "panic_dual_5m_maker",
-            "panic_mom_5m_maker",
-            "panic_rebound_5m_maker",
-            "panic_lockin_5m_maker",
-            // 11 orthogonal pattern-specific alpha strategies
-            "trend_pullback_5m_maker",
-            "late_drift_5m_maker",
-            "reversion_fade_5m_maker",
-            "mid_snapback_5m_maker",
-            "squeeze_fade_5m_maker",
-            "thin_book_anchor_5m_maker",
-            "consensus_fade_5m_maker",
-            "obi_pressure_5m_maker",
-            "btc_lead_lag_5m_taker",
-            "vol_squeeze_5m_maker",
-            "beta_diverge_5m_maker",
-            // 1 deep-water passive market maker
-            "passive_market_maker",
-            // 3 canonical Pair-Discount merge collectors
-            "pair_tight_5m_maker",
-            "pair_mid_5m_maker",
-            "pair_passive_5m_maker",
-        ]
+        Self::CANONICAL_MANAGED_STRATEGIES
+    }
+
+    /// Returns true if `strategy` belongs to the canonical built-in Smart Routing universe.
+    pub fn is_canonical_managed_strategy(strategy: &str) -> bool {
+        Self::CANONICAL_MANAGED_STRATEGIES.contains(&strategy)
     }
 
     /// Realized 3-minute spot range (high-low / low, in bps) for `asset`,
@@ -845,6 +855,43 @@ impl SpotPanicGuard {
         }
     }
 
+    /// Edge-triggered flag raised whenever `effective_micro_vol_tier` crosses
+    /// between `Calm` and `Elevated`/`Panic`, letting `Core::tick` rebalance
+    /// Smart Routing immediately without waiting for the 30s periodic timer.
+    pub fn take_micro_vol_tier_changed(&mut self) -> bool {
+        let changed = self.micro_vol_tier_changed;
+        self.micro_vol_tier_changed = false;
+        changed
+    }
+
+    fn refresh_micro_vol_tier_state(&mut self, now_ms: i64) {
+        if !self.cfg.enabled || now_ms <= 0 {
+            return;
+        }
+        let cur = self.effective_micro_vol_tier(now_ms);
+        let prev_high = matches!(
+            self.last_micro_vol_tier,
+            MicroVolTier::Elevated | MicroVolTier::Panic
+        );
+        let cur_high = matches!(cur, MicroVolTier::Elevated | MicroVolTier::Panic);
+        if prev_high != cur_high {
+            self.micro_vol_tier_changed = true;
+        }
+        self.last_micro_vol_tier = cur;
+    }
+
+    /// Hysteresis-stabilized 3-minute micro-volatility tier: escalates
+    /// immediately when 180s range crosses `18 bps` / `28 bps`, and holds
+    /// at least `Elevated` for 60s before stepping back down to `Calm`.
+    pub fn effective_micro_vol_tier(&self, now_ms: i64) -> MicroVolTier {
+        let raw = self.micro_vol_tier(now_ms);
+        if raw == MicroVolTier::Calm && now_ms > 0 && now_ms < self.micro_vol_elevated_until_ms {
+            MicroVolTier::Elevated
+        } else {
+            raw
+        }
+    }
+
     /// Signed underlying spot return (in bps) for `asset` over `window_ms`.
     /// Requires at least 3 samples in the window to filter single-tick glitches.
     pub fn spot_return_bps(&self, asset: &str, window_ms: i64, now_ms: i64) -> Option<f64> {
@@ -895,10 +942,8 @@ impl SpotPanicGuard {
         };
         let slot_idx = if round_slot <= 0 {
             now_ms / (dur_sec * 1_000)
-        } else if round_slot >= 1_000_000_000 {
-            round_slot / dur_sec
         } else {
-            round_slot
+            crate::round_id::round_slot_index(round_slot, dur_sec)
         };
         (dur_sec, slot_idx)
     }
@@ -942,6 +987,48 @@ impl SpotPanicGuard {
         (aligned, tracked)
     }
 
+    /// Returns signed spot displacement (in bps) AGAINST `held_is_up` vs round
+    /// open for every tracked sibling crypto asset (excluding `held_asset`).
+    /// Positive bps means the sibling moved in the OPPOSITE direction of our
+    /// open position.
+    pub fn sibling_spot_against_bps(
+        &self,
+        held_asset: &str,
+        held_is_up: bool,
+        round_slot: i64,
+        round_dur_sec: i64,
+        now_ms: i64,
+    ) -> Vec<(String, f64)> {
+        let held_key = held_asset.trim().to_ascii_uppercase();
+        let (dur_sec, slot_idx) = Self::normalize_slot_idx(round_slot, round_dur_sec, now_ms);
+        let opp_sign = if held_is_up { -1.0 } else { 1.0 };
+        let mut out = Vec::new();
+        for (asset, ring) in &self.asset_micro_samples {
+            if asset == &held_key {
+                continue;
+            }
+            let Some(&(last_ts, last_px)) = ring.back() else {
+                continue;
+            };
+            if last_px <= 0.0 || now_ms.saturating_sub(last_ts) > 30_000 {
+                continue;
+            }
+            let Some(anchor) = self
+                .round_spot_anchors
+                .get(&(asset.clone(), dur_sec, slot_idx))
+            else {
+                continue;
+            };
+            if anchor.open_price <= 0.0 {
+                continue;
+            }
+            let against_bps =
+                ((last_px - anchor.open_price) / anchor.open_price) * 10_000.0 * opp_sign;
+            out.push((asset.clone(), against_bps));
+        }
+        out
+    }
+
     /// Number of `>= 2 bps` sign reversals across round open observed so far in this round.
     pub fn round_whipsaw_flips(
         &self,
@@ -958,34 +1045,20 @@ impl SpotPanicGuard {
             .unwrap_or(0)
     }
 
-    /// Live Smart Routing pool combining macro `SpotPanicLevel` with calibrated
-    /// microstructure pattern routing: keeps the 10 orthogonal pattern-specific
-    /// alpha strategies active in `Normal` (filtered by `MarketPattern`), while
-    /// gating `panic_*` makers strictly to `Panic` macro or micro-vol stress tiers.
-    pub fn smart_route_target_pool(&self, now_ms: i64) -> Vec<&'static str> {
-        let mut pool = self.eligible_pool_for_regime();
-        if self.level() == SpotPanicLevel::Normal
-            && self.micro_vol_tier(now_ms) == MicroVolTier::Panic
-        {
-            for s in [
-                "panic_crush_5m_maker",
-                "panic_dual_5m_maker",
-                "panic_mom_5m_maker",
-                "panic_rebound_5m_maker",
-                "panic_lockin_5m_maker",
-            ] {
-                if !pool.contains(&s) {
-                    pool.push(s);
-                }
+    /// Live Smart Routing pool combining macro `SpotPanicLevel` and
+    /// microstructure `MarketPattern` (#799 / #803 / #808 / HF routing):
+    /// - `Unsure` / `Panic`: strict macro fail-closed empty pool.
+    /// - `Normal` / `Elevated`: 7 active verified +EV orthogonal Makers
+    ///   (including `obi_velocity_5m_maker`; `vol_squeeze_5m_maker` excluded
+    ///   from default auto-routing), then filtered by `MarketPattern` and the
+    ///   causal `vol_180s_bps >= 30.0` bps gate (`ThinBookStress` keeps
+    ///   defensive `obi_pressure_5m_maker` only).
+    pub fn smart_route_target_pool(&self, _now_ms: i64) -> Vec<&'static str> {
+        match self.level() {
+            SpotPanicLevel::Unsure | SpotPanicLevel::Panic => self.eligible_pool_for_regime(),
+            SpotPanicLevel::Normal | SpotPanicLevel::Elevated => {
+                self.filter_pool_by_pattern(self.eligible_pool_for_regime())
             }
-        }
-        if matches!(
-            self.level(),
-            SpotPanicLevel::Normal | SpotPanicLevel::Elevated
-        ) {
-            self.filter_pool_by_pattern(pool)
-        } else {
-            pool
         }
     }
 
@@ -1065,6 +1138,142 @@ impl SpotPanicGuard {
                     "smart_route_weak_momentum: {asset} 60s spot return {signed_60:+.2} bps < {SMART_ROUTE_MIN_60S_RETURN_BPS:.1} bps (strategy `{strategy}`)"
                 ));
             }
+        }
+
+        None
+    }
+
+    /// L2 book-depth, spread, VWAP impact, and extreme adverse-selection (OBI)
+    /// admission gate for ALL Smart-Routed directional opening BUYs (including
+    /// the core `<= 0.65` band that `blocks_smart_route_ev_quality` skips).
+    /// Exempts delta-neutral `pair_*`, passive market makers, and `atomic_batch`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blocks_smart_route_l2_quality(
+        &self,
+        strategy: &str,
+        is_taker: bool,
+        live_bid: Option<Decimal>,
+        live_ask: Option<Decimal>,
+        l2_bid_depth_usd: Option<Decimal>,
+        taker_vwap_impact: Option<Decimal>,
+        top3_obi: Option<Decimal>,
+    ) -> Option<String> {
+        if !self.cfg.enabled || !self.auto_route || self.cfg.high_conviction.enabled {
+            return None;
+        }
+        if strategy.starts_with("pair_")
+            || strategy == "atomic_batch"
+            || strategy == "passive_market_maker"
+            || strategy.contains("market_maker")
+            || strategy.contains("slow_mm")
+        {
+            return None;
+        }
+        let is_smart_routed = strategy.ends_with("_maker")
+            || strategy.ends_with("_taker")
+            || strategy.starts_with("mined_");
+        if !is_smart_routed {
+            return None;
+        }
+
+        // 1. Wide / vacuum bid-ask spread check (> 4c).
+        if let (Some(bid), Some(ask)) = (live_bid, live_ask)
+            && bid > Decimal::ZERO
+            && ask > Decimal::ZERO
+        {
+            let spread = ask - bid;
+            if spread > SMART_ROUTE_DIRECTIONAL_MAX_SPREAD {
+                return Some(format!(
+                    "smart_route_l2_wide_spread: book spread {spread} (> {SMART_ROUTE_DIRECTIONAL_MAX_SPREAD}) too wide for directional entry (strategy `{strategy}`)"
+                ));
+            }
+        }
+
+        // 2. Minimum resting L2 bid notional depth ($15 USD) so exits have real counterparty.
+        if let Some(depth_usd) = l2_bid_depth_usd
+            && depth_usd < SMART_ROUTE_MIN_L2_BID_DEPTH_USD
+        {
+            return Some(format!(
+                "smart_route_l2_thin_bid_depth: L2 bid depth ${depth_usd:.2} < min ${SMART_ROUTE_MIN_L2_BID_DEPTH_USD:.2} (strategy `{strategy}`)"
+            ));
+        }
+
+        // 3. Taker ask-side VWAP market impact ceiling (<= 2c).
+        if is_taker
+            && let Some(impact) = taker_vwap_impact
+            && impact > SMART_ROUTE_DIRECTIONAL_MAX_IMPACT
+        {
+            return Some(format!(
+                "smart_route_l2_excessive_impact: taker VWAP impact {impact:.4} > max {SMART_ROUTE_DIRECTIONAL_MAX_IMPACT} (strategy `{strategy}`)"
+            ));
+        }
+
+        // 4. Extreme top-3 L2 sell-wall adverse OBI veto (<= -0.80, >= 9:1 ask wall);
+        //    contrarian mean-reversion (`reversion_fade_*`) is exempt because it
+        //    deliberately fades oversold sell-wall extremes.
+        if !strategy.starts_with("reversion_fade")
+            && let Some(obi) = top3_obi
+            && obi <= SMART_ROUTE_HARD_ADVERSE_OBI_FLOOR
+        {
+            return Some(format!(
+                "smart_route_l2_adverse_obi: top-3 L2 OBI {obi:.3} <= {SMART_ROUTE_HARD_ADVERSE_OBI_FLOOR} heavy sell wall (strategy `{strategy}`)"
+            ));
+        }
+
+        None
+    }
+
+    /// Causal whipsaw-chop and cross-asset zero-consensus admission gate for
+    /// non-contrarian Smart-Routed directional opening BUYs (#795).
+    ///
+    /// Preserves healthy trend entries, contrarian mean-reversion
+    /// (`reversion_fade_*`), passive market makers, and delta-neutral `pair_*`:
+    /// 1. Whipsaw chop: vetoes when the asset has flipped sign `>= 3` times
+    ///    (`>= 2 bps` across round open) inside the same round.
+    /// 2. Zero consensus: vetoes when `>= 3` crypto spot feeds are tracked in
+    ///    the same round and `0` confirm the trade's direction (`>= 2 bps`).
+    pub fn blocks_smart_route_regime_signal(
+        &self,
+        asset: &str,
+        strategy: &str,
+        is_up: bool,
+        round_slot: i64,
+        round_dur_sec: i64,
+        now_ms: i64,
+    ) -> Option<String> {
+        if !self.cfg.enabled || !self.auto_route || self.cfg.high_conviction.enabled {
+            return None;
+        }
+        if strategy.starts_with("pair_")
+            || strategy.starts_with("reversion_fade")
+            || strategy == "atomic_batch"
+            || strategy == "passive_market_maker"
+            || strategy.contains("market_maker")
+            || strategy.contains("slow_mm")
+        {
+            return None;
+        }
+        let is_smart_routed = strategy.ends_with("_maker")
+            || strategy.ends_with("_taker")
+            || strategy.starts_with("mined_");
+        if !is_smart_routed {
+            return None;
+        }
+
+        let flips = self.round_whipsaw_flips(asset, round_slot, round_dur_sec, now_ms);
+        if flips >= SMART_ROUTE_MAX_WHIPSAW_FLIPS {
+            return Some(format!(
+                "smart_route_whipsaw_chop: {asset} flipped sign {flips}x (>= {SMART_ROUTE_MAX_WHIPSAW_FLIPS}x) in round {round_slot} (strategy `{strategy}`)"
+            ));
+        }
+
+        let (aligned, tracked) =
+            self.cross_asset_consensus(is_up, round_slot, round_dur_sec, now_ms);
+        if tracked >= SMART_ROUTE_MIN_CONSENSUS_TRACKED && aligned == 0 {
+            let dir = if is_up { "up" } else { "down" };
+            return Some(format!(
+                "smart_route_zero_consensus: {aligned}/{tracked} assets confirm `{dir}` in round {round_slot} (strategy `{strategy}`)"
+            ));
         }
 
         None
@@ -1238,6 +1447,19 @@ impl SpotPanicGuard {
             ring.pop_front();
         }
 
+        let peak = ring
+            .iter()
+            .filter(|(t, _, _)| *t >= cutoff)
+            .map(|(_, _, hi)| *hi)
+            .max();
+        let low = ring
+            .iter()
+            .filter(|(t, _, _)| *t >= cutoff)
+            .map(|(_, lo, _)| *lo)
+            .min();
+        let drop = peak.map_or(Decimal::ZERO, |p| pct_drop(p, price));
+        let rise = low.map_or(Decimal::ZERO, |l| pct_rise(l, price));
+
         // Update 1s-bucketed micro-volatility ring (320s) and causal round-open
         // anchors + whipsaw flip counters for 5m/15m rounds.
         if let Some(px_f) = price.to_f64()
@@ -1264,7 +1486,7 @@ impl SpotPanicGuard {
                 mring.pop_front();
             }
 
-            for dur_sec in [300i64, 900i64] {
+            for dur_sec in [300i64, 900i64, 3600i64] {
                 let dur_ms = dur_sec * 1_000;
                 let slot_idx = now_ms / dur_ms;
                 let anchor_key = (key.clone(), dur_sec, slot_idx);
@@ -1307,20 +1529,14 @@ impl SpotPanicGuard {
                     }
                 }
             }
-        }
 
-        let peak = ring
-            .iter()
-            .filter(|(t, _, _)| *t >= cutoff)
-            .map(|(_, _, hi)| *hi)
-            .max();
-        let low = ring
-            .iter()
-            .filter(|(t, _, _)| *t >= cutoff)
-            .map(|(_, lo, _)| *lo)
-            .min();
-        let drop = peak.map_or(Decimal::ZERO, |p| pct_drop(p, price));
-        let rise = low.map_or(Decimal::ZERO, |l| pct_rise(l, price));
+            if self.cross_asset_micro_vol_180s_bps(now_ms) >= MICRO_VOL_ELEVATED_BPS {
+                self.micro_vol_elevated_until_ms = self
+                    .micro_vol_elevated_until_ms
+                    .max(now_ms.saturating_add(60_000));
+            }
+            self.refresh_micro_vol_tier_state(now_ms);
+        }
         let move_1m = drop.max(rise);
         if move_1m >= DEFAULT_ASSET_SPIKE_1M_PCT {
             let cd_ms = DEFAULT_ASSET_SPIKE_COOLDOWN_SECS.saturating_mul(1_000);
@@ -1695,12 +1911,19 @@ impl SpotPanicGuard {
             }
             _ => {}
         }
+        self.refresh_micro_vol_tier_state(now_ms);
         self.refresh_market_pattern(now_ms);
     }
 
+    fn is_high_vol_specialist(strategy: &str) -> bool {
+        strategy.starts_with("elevated_") || strategy.starts_with("panic_")
+    }
+
     /// Returns `Some(reason)` when an opening BUY price exceeds the high-vol
-    /// entry cap (`high_vol_max_entry_px`, default `0.85`) during `Elevated` or
-    /// `Panic` regimes. Normal regime and exits are never blocked here.
+    /// entry cap (`high_vol_max_entry_px`, default `0.92`) during `Elevated` or
+    /// `Panic` regimes, or unconditionally for `elevated_*` / `panic_*`
+    /// high-vol specialists (including when activated via 3m micro-vol in macro
+    /// `Normal`). Exits and `pair_*` collectors are never blocked here.
     pub fn blocks_high_vol_entry_price(&self, price: Decimal, strategy: &str) -> Option<String> {
         if !self.cfg.enabled || !self.auto_route || strategy.starts_with("pair_") {
             return None;
@@ -1709,10 +1932,11 @@ impl SpotPanicGuard {
         if cap <= Decimal::ZERO || cap >= Decimal::ONE {
             return None;
         }
-        if !matches!(
+        let applies = matches!(
             self.level(),
             SpotPanicLevel::Elevated | SpotPanicLevel::Panic
-        ) {
+        ) || Self::is_high_vol_specialist(strategy);
+        if !applies {
             return None;
         }
         if price > cap {
@@ -1727,8 +1951,10 @@ impl SpotPanicGuard {
     /// Returns `Some(reason)` when a Smart-Routed directional opening BUY price
     /// exceeds `smart_route_max_entry_px` (default `0.65`, env
     /// `BK_SMART_ROUTE_MAX_ENTRY_PX`; `0` or `>= 1` disables).
-    /// Exempts pair collectors, passive market makers, atomic batches, and
-    /// strict `HighConvictionConfig` mode.
+    /// Exempts pair collectors, passive market makers, atomic batches,
+    /// high-vol specialists (`elevated_*` / `panic_*`, which are capped by
+    /// `high_vol_max_entry_px = 0.92` + `payoff_size_scale`), and strict
+    /// `HighConvictionConfig` mode.
     pub fn blocks_smart_route_entry_price(&self, price: Decimal, strategy: &str) -> Option<String> {
         if !self.cfg.enabled || !self.auto_route || self.cfg.high_conviction.enabled {
             return None;
@@ -1738,6 +1964,7 @@ impl SpotPanicGuard {
             return None;
         }
         if strategy.starts_with("pair_")
+            || Self::is_high_vol_specialist(strategy)
             || strategy == "atomic_batch"
             || strategy == "passive_market_maker"
             || strategy.contains("market_maker")
@@ -1845,16 +2072,23 @@ impl SpotPanicGuard {
         self.cfg.elevated_size_scale
     }
 
-    /// Returns `< 1.0` (default `0.50`) when a 5m Maker strategy's opening BUY
-    /// fires early in a round (`time_left_sec > early_entry_cutoff_secs`,
-    /// default `120s`), keeping tail entries (`<= 120s`) at full `1.0x` size
-    /// while halving early-entry exposure to mid-round V-reversals.
-    /// Scoped to `*_maker` strategies so legacy core/synthetic strategies stay untouched.
-    pub fn early_entry_size_scale(&self, strategy: &str, time_left_sec: i64) -> Decimal {
+    /// Returns `< 1.0` (default `0.50`) when a high-price (`> 0.65`)
+    /// negative-asymmetry 5m Maker opening BUY fires early in a round
+    /// (`time_left_sec > early_entry_cutoff_secs`, default `120s`).
+    /// Cheap-convexity entries (`<= 0.65`) and tail entries (`<= 120s`) stay
+    /// at full `1.0x` size so positive-convexity setups are not unnecessarily
+    /// halved.
+    pub fn early_entry_size_scale(
+        &self,
+        strategy: &str,
+        price: Decimal,
+        time_left_sec: i64,
+    ) -> Decimal {
         if !self.cfg.enabled
             || !self.auto_route
             || !strategy.ends_with("_maker")
             || strategy.starts_with("pair_")
+            || price <= DEFAULT_SMART_ROUTE_MAX_ENTRY_PX
             || self.cfg.early_entry_cutoff_secs <= 0
             || self.cfg.early_entry_size_scale >= Decimal::ONE
             || self.cfg.early_entry_size_scale <= Decimal::ZERO
@@ -1868,28 +2102,40 @@ impl SpotPanicGuard {
         }
     }
 
-    /// Payoff-asymmetry size multiplier for binary-option opening BUY entries.
-    /// Payout is capped at $1.00, so high-price entries (>0.65) carry steep
-    /// negative reward/risk (e.g. 0.88 = 1:7.3). Keeps <=0.65 at full 1.0x and
-    /// steps down high-price tail exposure (0.75x / 0.50x / 0.30x).
-    /// ponytail: fixed 4-tier ladder; expose per-tier env knobs only if live data demands tuning.
+    /// Bilateral price-band risk-parity size multiplier for binary-option opening BUY entries.
+    /// - Convex cheap entries (`< 0.40`) keep `0.85x` sizing (low dollar cost per share and
+    ///   favorable merge/payout convexity, bounded downstream by `clamp_hedge_pair_share_cap`).
+    /// - Coin-flip maximum-variance zone (`0.40..=0.60`) is throttled to `0.45x` to curb
+    ///   high-variance `$0.45–$0.55` notional blowups.
+    /// - Mid-confidence band (`0.60..=0.75`) scales to `0.60x`.
+    /// - High-price negative-odds tail (`> 0.75`) steps down (`0.50x` for `0.75..=0.85`,
+    ///   `0.30x` for `> 0.85`) because payout is capped at $1.00.
+    ///
+    /// Applies to Smart-Routed directional strategies (`*_maker`, `mined_*`) while exempting
+    /// delta-neutral `pair_*`, market makers, and non-smart-routed legacy strategies.
     pub fn payoff_size_scale(&self, strategy: &str, price: Decimal) -> Decimal {
+        let is_managed_directional = (strategy.ends_with("_maker")
+            || strategy.starts_with("mined_"))
+            && !strategy.starts_with("pair_")
+            && !strategy.contains("market_maker")
+            && !strategy.contains("slow_mm");
         if !self.cfg.enabled
             || !self.auto_route
             || !self.cfg.payoff_sizing_enabled
-            || !strategy.ends_with("_maker")
-            || strategy.starts_with("pair_")
+            || !is_managed_directional
         {
             return Decimal::ONE;
         }
-        if price > dec!(0.85) {
-            dec!(0.30)
-        } else if price > dec!(0.75) {
+        if price < dec!(0.40) {
+            dec!(0.85)
+        } else if price <= dec!(0.60) {
+            dec!(0.45)
+        } else if price <= dec!(0.75) {
+            dec!(0.60)
+        } else if price <= dec!(0.85) {
             dec!(0.50)
-        } else if price > dec!(0.65) {
-            dec!(0.75)
         } else {
-            Decimal::ONE
+            dec!(0.30)
         }
     }
 

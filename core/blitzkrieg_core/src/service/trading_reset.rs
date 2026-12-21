@@ -310,6 +310,21 @@ impl Core {
             trades.retain(|t| t.account_id != account_id);
         }
         self.recent_verified_trades.retain(|_, v| !v.is_empty());
+        self.strategy_corr_pairs = crate::attribution::compute_strategy_live_correlation_pairs(
+            &self.recent_verified_trades,
+        );
+        // Lifecycle/graveyard blacklists and toxicity pauses are core-wide shared
+        // gates across all accounts. Only clear them when resetting a sole account;
+        // in multi-account cores, resetting one account must preserve global
+        // operator blacklists and strategy gates for sibling accounts.
+        let single_account = self.accounts.account_list().len() <= 1;
+        if single_account {
+            self.lifecycle_registry.reset_all_at(now_ms);
+            self.persist_lifecycle_state();
+            self.toxic_paused_until_ms.clear();
+            self.pending_toxicity_checks.clear();
+            self.live_toxicity_trackers.clear();
+        }
         if let Some(l) = self.applied_log.as_ref() {
             l.compact(&[]);
         }
@@ -385,7 +400,11 @@ impl Core {
         // 结算簿键无账户归属，保持整簿重置 —— 账户维清算绝不产生跨账户
         // claims 复活。
         self.settlement = crate::settlement::SettlementBook::new(None);
-        self.recon_watermark_ms = 0;
+        self.recon_dedup
+            .clear_account(account_id.as_str(), single_account);
+        if let Some(db) = self.position_db.as_ref() {
+            db.save_recon_state(&self.recon_dedup);
+        }
 
         // 记账审计与交易记录同生共死：trade_db 清零后，带着旧 realized 的锚点
         // 会让 trade_ledger_identity 永久假红（锚点不动但账目已归零），
@@ -444,6 +463,26 @@ impl Core {
             reset_balance,
             self.equity_basis(),
         );
+        // Re-anchor drawdown-adaptive high-water equity to the post-reset balance
+        // so pre-reset peak equity never throttles sizing on a clean account.
+        let peak_val = if reset_balance > Decimal::ZERO {
+            self.account_peak_equity
+                .insert(account_id.as_str().to_string(), reset_balance);
+            Some(reset_balance.to_string())
+        } else {
+            self.account_peak_equity.remove(account_id.as_str());
+            None
+        };
+        if let Some(store) = self.store.as_deref() {
+            let scope = crate::store::AccountScope::new(&account_id);
+            if let Err(e) = store.put_setting(scope, "quant.peak_equity_usd", peak_val.as_deref()) {
+                tracing::warn!(
+                    account = %account_id,
+                    error = ?e,
+                    "quant.peak_equity_usd reset persistence failed"
+                );
+            }
+        }
         // The reset rewrote this account's journal into a single `Reset` row —
         // a new evidence generation with its own row-seq space. Drop bound
         // venues' cursors and truth baselines so the next venue report adopts

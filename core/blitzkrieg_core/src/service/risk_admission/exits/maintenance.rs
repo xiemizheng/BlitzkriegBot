@@ -91,13 +91,62 @@ impl Core {
             }
             if had_transition && self.spot_panic_guard.auto_route_enabled() {
                 self.spot_panic_guard.take_pattern_changed();
+                self.spot_panic_guard.take_micro_vol_tier_changed();
                 self.last_auto_route_rebalance_ms = now_ms;
                 let _ = self.apply_auto_strategy_routing("regime_transition", now_ms);
+            } else if self.spot_panic_guard.take_micro_vol_tier_changed()
+                && self.spot_panic_guard.auto_route_enabled()
+            {
+                self.spot_panic_guard.take_pattern_changed();
+                self.last_auto_route_rebalance_ms = now_ms;
+                let _ = self.apply_auto_strategy_routing("micro_vol_transition", now_ms);
             } else if self.spot_panic_guard.take_pattern_changed()
                 && self.spot_panic_guard.auto_route_enabled()
             {
                 self.last_auto_route_rebalance_ms = now_ms;
-                let _ = self.apply_auto_strategy_routing("pattern_transition", now_ms);
+                let report = self.apply_auto_strategy_routing("pattern_transition", now_ms);
+                if self.spot_panic_guard.market_pattern().is_defensive() && report.applied {
+                    let allowed: HashSet<&str> = report
+                        .target_strategies
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect();
+                    let mm_live_allowed = self.slow_mm.live_entries_allowed();
+                    let pattern_name = self.spot_panic_guard.market_pattern().as_str();
+                    let buy_ids: Vec<String> = self
+                        .ome
+                        .live_orders()
+                        .iter()
+                        .filter(|o| {
+                            let is_mm =
+                                crate::risk::bulkhead::StrategyCategory::classify(&o.strategy)
+                                    == crate::risk::bulkhead::StrategyCategory::MarketMaking;
+                            o.status.is_live()
+                                && !o.cancel_requested
+                                && o.side == Side::Buy
+                                && !crate::risk::is_close_intent(&o.internal_key)
+                                && !crate::position::is_hedge_strategy(&o.strategy)
+                                && o.strategy != "cross_venue_arb"
+                                && !(mm_live_allowed && is_mm)
+                                && !allowed.contains(o.strategy.as_str())
+                        })
+                        .map(|o| o.order_id.clone())
+                        .collect();
+                    let mut cancelled = 0usize;
+                    for id in &buy_ids {
+                        if self.cancel(id, now_ms).is_ok() {
+                            cancelled += 1;
+                        }
+                    }
+                    if !buy_ids.is_empty() {
+                        tracing::warn!(
+                            pattern = pattern_name,
+                            cancelled,
+                            total = buy_ids.len(),
+                            "defensive_pattern_drain: cancelled disallowed resting opening BUY orders"
+                        );
+                    }
+                }
             } else if self.spot_panic_guard.auto_route_enabled()
                 && now_ms > 0
                 && now_ms.saturating_sub(self.last_auto_route_rebalance_ms) >= 30_000
@@ -1123,10 +1172,14 @@ impl Core {
             else {
                 continue;
             };
-            let Some(outcome) = self.positions.merge_condition(&condition_id, now_ms) else {
+            let Some(outcome) =
+                self.positions
+                    .merge_condition_for_account(&intent_account, &condition_id, now_ms)
+            else {
                 tracing::info!(
+                    account = %intent_account,
                     condition = %condition_id,
-                    "merge intent: no complete pair to burn (one-sided or cross-account) — legs stay open"
+                    "merge intent: no complete pair to burn for account — legs stay open"
                 );
                 continue;
             };
@@ -1342,6 +1395,18 @@ impl Core {
             } else {
                 (true, false)
             };
+            let acct_ids: Vec<AccountId> = self
+                .positions
+                .open_positions()
+                .iter()
+                .map(|p| p.account_id.clone())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            for acct_id in acct_ids {
+                let eq = self.account_total_equity(&acct_id);
+                self.positions.set_account_equity(&acct_id, eq);
+            }
             for req in self.positions.check_exits_interval(
                 &book_fn,
                 now_ms,
@@ -1379,20 +1444,60 @@ impl Core {
                         .account_exit
                         .get(pos.account_id.as_str())
                         .unwrap_or(&self.config.positions.exit);
-                    if acct_exit.stop_require_spot_flip
-                        && self
-                            .engine
-                            .as_ref()
-                            .and_then(|e| e.spot_moved_against(&pos.asset, pos.direction, now_ms))
-                            == Some(false)
-                    {
-                        tracing::debug!(
-                            position_id = %pos.id,
-                            asset = %pos.asset,
-                            direction = pos.direction.as_str(),
-                            "conditional stop-loss withheld: spot has not flipped against position"
+                    if acct_exit.stop_require_spot_flip {
+                        let dur_sec = self.position_eff_round_sec(pos.account_id.as_str(), &pos);
+                        let strike = self.fair_value_engine.strike_for_round(
+                            &pos.asset,
+                            dur_sec,
+                            pos.round_slot,
+                            now_ms,
                         );
-                        continue;
+                        let spot_confirmed = self.engine.as_ref().and_then(|e| {
+                            let momentum = e.spot_moved_against(&pos.asset, pos.direction, now_ms);
+                            let strike_crossed = strike.and_then(|k| {
+                                e.spot_against_strike_sustained(
+                                    &pos.asset,
+                                    pos.direction,
+                                    k,
+                                    now_ms,
+                                )
+                            });
+                            match (momentum, strike_crossed) {
+                                (Some(true), _) | (_, Some(true)) => Some(true),
+                                (Some(false), _) | (_, Some(false)) => Some(false),
+                                (None, None) => None,
+                            }
+                        });
+                        // Catastrophic-loss bypass: never let `stop_require_spot_flip`
+                        // ride a genuine near-zero collapse to -100% when the book
+                        // spread is healthy and the grace period has elapsed.
+                        let catastrophic_bypass = self.is_catastrophic_stop_bypass(
+                            &pos,
+                            req.exit_price,
+                            acct_exit,
+                            now_ms,
+                        );
+                        let cc_mode = crate::exit_policy::CounterConsensusExitMode::active();
+                        let cc_bypass = if cc_mode.stop_cap_pct().is_some() {
+                            let (opp_bid_thresh, spot_bps) = cc_mode.sibling_decided_thresholds();
+                            self.is_counter_consensus_against(
+                                &pos,
+                                now_ms,
+                                opp_bid_thresh,
+                                spot_bps,
+                            )
+                        } else {
+                            false
+                        };
+                        if !catastrophic_bypass && !cc_bypass && spot_confirmed == Some(false) {
+                            tracing::debug!(
+                                position_id = %pos.id,
+                                asset = %pos.asset,
+                                direction = pos.direction.as_str(),
+                                "conditional stop-loss withheld: spot has not flipped against position"
+                            );
+                            continue;
+                        }
                     }
                 }
                 has_job.insert(pos.id.clone());
@@ -1417,6 +1522,89 @@ impl Core {
                     // position, every no-ladder path unchanged).
                     close_shares: req.close_shares,
                 });
+            }
+
+            // Counter-consensus tightened stop-loss overlay: when all 3 sibling
+            // coins in the same round are decisively decided against an open
+            // directional position, enforce the tightened stop-loss cap
+            // (bypassing `stop_require_spot_flip`, while still respecting grace,
+            // spread guard, and wick guard).
+            let cc_mode = crate::exit_policy::CounterConsensusExitMode::active();
+            if let Some(cc_stop_cap) = cc_mode.stop_cap_pct() {
+                let (opp_bid_thresh, spot_bps) = cc_mode.sibling_decided_thresholds();
+                let open_snapshot = self.positions.open_positions().to_vec();
+                for pos in &open_snapshot {
+                    if has_job.contains(&pos.id)
+                        || pos.shares <= Decimal::ZERO
+                        || pos.entry_price <= Decimal::ZERO
+                        || crate::position::is_hedge_strategy(&pos.strategy)
+                        || pos.strategy.starts_with("pair_")
+                    {
+                        continue;
+                    }
+                    let is_pair_leg = open_snapshot.iter().any(|other| {
+                        other.id != pos.id
+                            && other.account_id == pos.account_id
+                            && other.condition_id == pos.condition_id
+                    });
+                    if is_pair_leg {
+                        continue;
+                    }
+                    let acct_exit = self.exit_config_for(&pos.account_id);
+                    let hold_sec = (now_ms.saturating_sub(pos.entered_at_ms)) / 1_000;
+                    if hold_sec < acct_exit.exit_grace_sec {
+                        continue;
+                    }
+                    if pos.expires_at_ms > 0 && now_ms >= pos.expires_at_ms {
+                        continue;
+                    }
+                    let Some(book) = self.books.get(&pos.token_id) else {
+                        continue;
+                    };
+                    let view = crate::exit_policy::BookView::from_book(book, book.received_ms);
+                    if view.best_bid <= Decimal::ZERO
+                        || !crate::exit_policy::book_is_fresh(&view, now_ms, &acct_exit)
+                    {
+                        continue;
+                    }
+                    if acct_exit.stop_max_spread > Decimal::ZERO
+                        && view.has_asks
+                        && (view.best_ask - view.best_bid) > acct_exit.stop_max_spread
+                    {
+                        continue;
+                    }
+                    let judge_px = if view.mid_price > Decimal::ZERO
+                        && (view.mid_price - view.best_bid) / view.mid_price
+                            > acct_exit.max_bid_wick_pct / Decimal::ONE_HUNDRED
+                    {
+                        view.mid_price
+                    } else {
+                        view.best_bid
+                    };
+                    let pnl_pct = crate::exit_policy::pnl_pct(judge_px, pos.entry_price);
+                    if pnl_pct > -cc_stop_cap {
+                        continue;
+                    }
+                    if !self.is_counter_consensus_against(pos, now_ms, opp_bid_thresh, spot_bps) {
+                        continue;
+                    }
+                    has_job.insert(pos.id.clone());
+                    jobs.push(ExitJob {
+                        position_id: pos.id.clone(),
+                        token: pos.token_id.clone(),
+                        condition_id: pos.condition_id.clone(),
+                        price: view.best_bid,
+                        reason: ExitReason::StopLoss,
+                        use_maker: false,
+                        exit_price: None,
+                        internal_key: exit_intent_key("exit", pos, "CounterConsensusStop"),
+                        strategy: pos.strategy.clone(),
+                        asset: pos.asset.clone(),
+                        direction: pos.direction.as_str().to_string(),
+                        account_id: pos.account_id.clone(),
+                        close_shares: None,
+                    });
+                }
             }
         }
 
@@ -1672,9 +1860,48 @@ impl Core {
         }
 
         self.submit_exit_jobs(jobs, now_ms);
-        self.auto_merge_hedge_exit_pairs(now_ms);
-        self.sync_hedge_exit_makers(now_ms);
+        if self.config.auto_exits_enabled {
+            self.auto_merge_hedge_exit_pairs(now_ms);
+            self.sync_hedge_exit_makers(now_ms);
+        }
         Ok(())
+    }
+
+    /// Catastrophic-loss bypass for `ExitConfig::stop_require_spot_flip`:
+    /// never withhold a `StopLoss` into a near-zero `-100%` settlement wipeout
+    /// once the entry grace period has elapsed, the live orderbook spread is
+    /// healthy (within `stop_max_spread` when armed), and the option price has
+    /// genuinely collapsed (`<= 0.10` or `>= 70%` drawdown from `entry_price`).
+    pub(crate) fn is_catastrophic_stop_bypass(
+        &self,
+        pos: &crate::position::OpenPosition,
+        exit_price: Decimal,
+        acct_exit: &crate::exit_policy::ExitConfig,
+        now_ms: i64,
+    ) -> bool {
+        if exit_price <= Decimal::ZERO {
+            return false;
+        }
+        let grace_ms = acct_exit.exit_grace_sec.max(0).saturating_mul(1_000);
+        if now_ms.saturating_sub(pos.entered_at_ms) < grace_ms {
+            return false;
+        }
+        if acct_exit.stop_max_spread > Decimal::ZERO {
+            let spread_ok = self.books.get(&pos.token_id).is_some_and(|book| {
+                match (book.best_bid(), book.best_ask()) {
+                    (Some(bid), Some(ask)) if bid > Decimal::ZERO && ask >= bid => {
+                        ask - bid <= acct_exit.stop_max_spread
+                    }
+                    _ => false,
+                }
+            });
+            if !spread_ok {
+                return false;
+            }
+        }
+        exit_price <= rust_decimal_macros::dec!(0.10)
+            || (pos.entry_price > Decimal::ZERO
+                && exit_price <= pos.entry_price * rust_decimal_macros::dec!(0.30))
     }
 
     /// Sweep the 48-hour strategy graveyard for strategies persistently degraded

@@ -7,9 +7,13 @@
 //! maintained by `SpotPanicGuard` (zero extra feeds, zero hot-path allocations).
 
 use super::{BID_DRAIN_WINDOW_MS, SpotPanicGuard, SpotPanicLevel, WINDOW_1M_MS, WINDOW_3M_MS};
+use std::collections::VecDeque;
 
 const WINDOW_SQUEEZE_FAST_MS: i64 = 45_000;
 const PATTERN_DWELL_MS: i64 = 30_000;
+const PATTERN_COOLDOWN_MS: i64 = 30_000;
+const PATTERN_ENTER_CONFIRMATIONS: u8 = 2;
+const MAX_PATTERN_TRANSITIONS: usize = 16;
 const MIN_ER_SAMPLES: usize = 4;
 
 /// Microstructure price-action & liquidity pattern detected in real time.
@@ -43,6 +47,17 @@ impl MarketPattern {
     }
 }
 
+/// Structured audit entry emitted on each confirmed `MarketPattern` transition.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatternTransition {
+    pub from: String,
+    pub to: String,
+    pub reason: String,
+    pub confidence_pct: u8,
+    pub at_ms: i64,
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarketPatternMetrics {
@@ -73,7 +88,13 @@ pub(super) struct PatternState {
     pub(super) confidence_pct: u8,
     pub(super) reason: String,
     pub(super) hold_until_ms: i64,
+    pub(super) cooldown_until_ms: i64,
+    pub(super) pending_candidate: Option<MarketPattern>,
+    pub(super) pending_count: u8,
+    pub(super) false_switch_rollbacks: u64,
     pub(super) changed: bool,
+    pub(super) high_vol_gated: bool,
+    pub(super) transitions: VecDeque<PatternTransition>,
 }
 
 impl PatternState {
@@ -83,10 +104,22 @@ impl PatternState {
             confidence_pct: 80,
             reason: "balanced_default".to_string(),
             hold_until_ms: 0,
+            cooldown_until_ms: 0,
+            pending_candidate: None,
+            pending_count: 0,
+            false_switch_rollbacks: 0,
             changed: false,
+            high_vol_gated: false,
+            transitions: VecDeque::with_capacity(MAX_PATTERN_TRANSITIONS),
         }
     }
 }
+
+/// Strictly causal 3-minute cross-asset volatility ceiling (bps) above which
+/// Smart Routing switches from the full balanced pool to the volatile-native
+/// orderbook-imbalance engines (`obi_pressure_5m_maker`, `obi_velocity_5m_maker`),
+/// suppressing range-edge strategies that bleed under sharp volatility expansion.
+pub const HIGH_VOL_ROUTING_GATE_BPS: f64 = 30.0;
 
 impl SpotPanicGuard {
     /// Current hysteresis-stabilized microstructure pattern.
@@ -105,6 +138,17 @@ impl SpotPanicGuard {
         let changed = self.pattern_state.changed;
         self.pattern_state.changed = false;
         changed
+    }
+
+    /// Number of transient non-defensive transition candidates that reverted
+    /// before reaching consecutive confirmation.
+    pub fn pattern_false_switch_rollbacks(&self) -> u64 {
+        self.pattern_state.false_switch_rollbacks
+    }
+
+    /// Drain buffered confirmed `MarketPattern` transitions for audit logging.
+    pub fn take_pattern_transitions(&mut self) -> Vec<PatternTransition> {
+        self.pattern_state.transitions.drain(..).collect()
     }
 
     /// Computes live microstructure metrics and returns the current pattern snapshot
@@ -144,8 +188,9 @@ impl SpotPanicGuard {
         }
     }
 
-    /// Advances the microstructure pattern state machine with 30s dwell
-    /// hysteresis (defensive patterns preempt immediately).
+    /// Advances the microstructure pattern state machine with consecutive
+    /// confirmation, 30s dwell hysteresis, post-defensive cooldown, and
+    /// rollback counting (defensive patterns still preempt immediately).
     pub(super) fn refresh_market_pattern(&mut self, now_ms: i64) {
         if !self.cfg.enabled || now_ms <= 0 {
             return;
@@ -153,78 +198,169 @@ impl SpotPanicGuard {
         if matches!(self.level(), SpotPanicLevel::Panic | SpotPanicLevel::Unsure) {
             self.pattern_state.active = MarketPattern::Balanced;
             self.pattern_state.hold_until_ms = 0;
+            self.pattern_state.cooldown_until_ms = 0;
+            self.pattern_state.pending_candidate = None;
+            self.pattern_state.pending_count = 0;
+            self.pattern_state.high_vol_gated = false;
             return;
         }
         let metrics = self.compute_pattern_metrics(now_ms);
+        let next_high_vol = metrics.vol_180s_bps >= HIGH_VOL_ROUTING_GATE_BPS;
+        if next_high_vol != self.pattern_state.high_vol_gated {
+            self.pattern_state.high_vol_gated = next_high_vol;
+            self.pattern_state.changed = true;
+        }
         let (candidate, conf, reason) = self.classify_raw_pattern(&metrics);
         let prev = self.pattern_state.active;
         if candidate == prev {
+            if self.pattern_state.pending_candidate.take().is_some() {
+                self.pattern_state.pending_count = 0;
+                self.pattern_state.false_switch_rollbacks =
+                    self.pattern_state.false_switch_rollbacks.saturating_add(1);
+            }
             self.pattern_state.confidence_pct = conf;
             self.pattern_state.reason = reason;
             return;
         }
-        let can_switch = now_ms >= self.pattern_state.hold_until_ms
-            || (candidate.is_defensive() && !prev.is_defensive());
-        if can_switch {
-            self.pattern_state.active = candidate;
-            self.pattern_state.confidence_pct = conf;
-            self.pattern_state.reason = reason;
-            self.pattern_state.hold_until_ms = now_ms.saturating_add(PATTERN_DWELL_MS);
-            self.pattern_state.changed = true;
+        let immediate_defensive = candidate.is_defensive() && !prev.is_defensive();
+        if !immediate_defensive {
+            let in_dwell = now_ms < self.pattern_state.hold_until_ms;
+            let in_cooldown = now_ms < self.pattern_state.cooldown_until_ms
+                && candidate != MarketPattern::Balanced;
+            if in_dwell || in_cooldown {
+                return;
+            }
+            if self.pattern_state.pending_candidate == Some(candidate) {
+                self.pattern_state.pending_count =
+                    self.pattern_state.pending_count.saturating_add(1);
+            } else {
+                if self.pattern_state.pending_candidate.is_some() {
+                    self.pattern_state.false_switch_rollbacks =
+                        self.pattern_state.false_switch_rollbacks.saturating_add(1);
+                }
+                self.pattern_state.pending_candidate = Some(candidate);
+                self.pattern_state.pending_count = 1;
+            }
+            if self.pattern_state.pending_count < PATTERN_ENTER_CONFIRMATIONS {
+                return;
+            }
         }
+        self.pattern_state.pending_candidate = None;
+        self.pattern_state.pending_count = 0;
+        self.pattern_state.active = candidate;
+        self.pattern_state.confidence_pct = conf;
+        self.pattern_state.reason = reason.clone();
+        self.pattern_state.hold_until_ms = now_ms.saturating_add(PATTERN_DWELL_MS);
+        if prev.is_defensive() && !candidate.is_defensive() {
+            self.pattern_state.cooldown_until_ms = now_ms.saturating_add(PATTERN_COOLDOWN_MS);
+        }
+        if self.pattern_state.transitions.len() >= MAX_PATTERN_TRANSITIONS {
+            self.pattern_state.transitions.pop_front();
+        }
+        self.pattern_state.transitions.push_back(PatternTransition {
+            from: prev.as_str().to_string(),
+            to: candidate.as_str().to_string(),
+            reason,
+            confidence_pct: conf,
+            at_ms: now_ms,
+        });
+        self.pattern_state.changed = true;
     }
 
     /// Filters a `Normal` or `Elevated` regime pool according to the active
-    /// microstructure pattern. Always keeps `pair_*` merge collectors intact.
+    /// 6 microstructure patterns plus the causal 3-minute micro-volatility gate:
+    /// - `Balanced`: range/balanced Makers (suppresses `vol_squeeze_5m_maker`, `elevated_range_expand_maker`, and negative-EV `mined_passive_panic_vacuum`)
+    /// - `VolSqueeze`: activates `vol_squeeze_5m_maker` plus breakout/OBI-velocity specialists
+    /// - `Trending`: momentum, breakout, and OBI impulse specialists; suppresses reversion/squeeze/vacuum
+    /// - `ChopWhipsaw`: defensive OBI + mean-reversion; suppresses breakouts/squeeze/flight/vacuum
+    /// - `Divergence`: cross-asset dispersion OBI + reversion + exhaustion specialists
+    /// - `ThinBookStress`: defensive OBI bid-wall engines only
+    /// - `high_vol_gated` (`vol_180s_bps >= 30.0` bps): volatile-native OBI engines only
     pub(super) fn filter_pool_by_pattern(&self, pool: Vec<&'static str>) -> Vec<&'static str> {
-        // ponytail: fixed pattern->strategy allow/suppress table; move to config only if live tuning demands it.
-        match self.market_pattern() {
-            MarketPattern::Balanced => pool,
-            MarketPattern::Trending => pool
+        let mut filtered: Vec<&'static str> = match self.market_pattern() {
+            MarketPattern::Balanced => pool
                 .into_iter()
                 .filter(|&s| {
                     !matches!(
                         s,
-                        "reversion_fade_5m_maker"
-                            | "squeeze_fade_5m_maker"
-                            | "consensus_fade_5m_maker"
+                        "vol_squeeze_5m_maker"
+                            | "elevated_range_expand_maker"
+                            | "mined_passive_panic_vacuum"
+                    )
+                })
+                .collect(),
+            MarketPattern::VolSqueeze => pool
+                .into_iter()
+                .filter(|&s| {
+                    matches!(
+                        s,
+                        "vol_squeeze_5m_maker"
+                            | "elevated_vol_breakout_maker"
+                            | "obi_velocity_5m_maker"
+                            | "obi_velocity_5m_passive_maker"
+                            | "ask_exhaustion_5m_maker"
+                    )
+                })
+                .collect(),
+            MarketPattern::Trending => pool
+                .into_iter()
+                .filter(|&s| {
+                    matches!(
+                        s,
+                        "elevated_vol_breakout_maker"
+                            | "elevated_range_expand_maker"
+                            | "obi_velocity_5m_maker"
+                            | "obi_velocity_5m_passive_maker"
+                            | "obi_pressure_5m_maker"
+                            | "obi_pressure_5m_passive_maker"
+                            | "mined_panic_flight_winner_g1_1"
                     )
                 })
                 .collect(),
             MarketPattern::ChopWhipsaw => pool
                 .into_iter()
                 .filter(|&s| {
-                    s.starts_with("pair_")
-                        || matches!(
-                            s,
-                            "reversion_fade_5m_maker"
-                                | "squeeze_fade_5m_maker"
-                                | "consensus_fade_5m_maker"
-                                | "obi_pressure_5m_maker"
-                        )
-                })
-                .collect(),
-            MarketPattern::VolSqueeze => pool
-                .into_iter()
-                .filter(|&s| {
-                    s.starts_with("pair_")
-                        || matches!(
-                            s,
-                            "vol_squeeze_5m_maker"
-                                | "squeeze_fade_5m_maker"
-                                | "obi_pressure_5m_maker"
-                        )
+                    matches!(
+                        s,
+                        "obi_pressure_5m_maker"
+                            | "obi_pressure_5m_passive_maker"
+                            | "volatile_obi_reversion_5m_maker"
+                            | "ask_exhaustion_5m_maker"
+                    )
                 })
                 .collect(),
             MarketPattern::Divergence => pool
                 .into_iter()
-                .filter(|&s| !matches!(s, "elevated_agree_5m_maker" | "late_drift_5m_maker"))
+                .filter(|&s| {
+                    matches!(
+                        s,
+                        "obi_pressure_5m_maker"
+                            | "obi_pressure_5m_passive_maker"
+                            | "obi_velocity_5m_maker"
+                            | "obi_velocity_5m_passive_maker"
+                            | "volatile_obi_reversion_5m_maker"
+                            | "ask_exhaustion_5m_maker"
+                    )
+                })
                 .collect(),
             MarketPattern::ThinBookStress => pool
                 .into_iter()
-                .filter(|&s| s.starts_with("pair_") || s == "obi_pressure_5m_maker")
+                .filter(|&s| matches!(s, "obi_pressure_5m_maker" | "obi_pressure_5m_passive_maker"))
                 .collect(),
+        };
+        if self.pattern_state.high_vol_gated {
+            filtered.retain(|&s| {
+                matches!(
+                    s,
+                    "obi_pressure_5m_maker"
+                        | "obi_pressure_5m_passive_maker"
+                        | "obi_velocity_5m_maker"
+                        | "obi_velocity_5m_passive_maker"
+                        | "volatile_obi_reversion_5m_maker"
+                )
+            });
         }
+        filtered
     }
 
     fn compute_pattern_metrics(&self, now_ms: i64) -> MarketPatternMetrics {
@@ -257,7 +393,7 @@ impl SpotPanicGuard {
     }
 
     fn classify_raw_pattern(&self, m: &MarketPatternMetrics) -> (MarketPattern, u8, String) {
-        if m.drained_tokens >= 1 && m.drained_tokens < self.cfg.drain_tokens_trigger {
+        if m.drained_tokens >= 2 && m.drained_tokens < self.cfg.drain_tokens_trigger {
             let conf = 75u8.saturating_add((m.drained_tokens as u8).saturating_mul(8).min(20));
             return (
                 MarketPattern::ThinBookStress,
@@ -447,4 +583,54 @@ fn round2(v: f64) -> f64 {
 
 fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
+}
+
+#[cfg(test)]
+mod fsm_tests {
+    use super::*;
+    use crate::spot_panic::SpotPanicConfig;
+    use rust_decimal::Decimal;
+    use rust_decimal_macros::dec;
+
+    #[test]
+    fn non_defensive_trending_requires_two_confirmations_and_records_transition() {
+        let mut g = SpotPanicGuard::new(SpotPanicConfig::default());
+        let t0 = 1_700_000_000_000i64;
+        // Feed clean upward trend on BTC (>= 8 bps, ER ~ 1.0).
+        for i in 0..=5 {
+            g.on_spot("BTC", dec!(100_000) + Decimal::from(i * 25), t0 + i * 2_000);
+        }
+        // First refresh sees Trending once -> pending, stays Balanced.
+        g.refresh_market_pattern(t0 + 10_000);
+        assert_eq!(g.market_pattern(), MarketPattern::Balanced);
+        assert!(!g.take_pattern_changed());
+
+        // Second consecutive refresh confirms Trending -> transitions & emits audit entry.
+        g.refresh_market_pattern(t0 + 11_000);
+        assert_eq!(g.market_pattern(), MarketPattern::Trending);
+        assert!(g.take_pattern_changed());
+        let tx = g.take_pattern_transitions();
+        assert_eq!(tx.len(), 1);
+        assert_eq!(tx[0].from, "balanced");
+        assert_eq!(tx[0].to, "trending");
+    }
+
+    #[test]
+    fn transient_candidate_rolls_back_without_switching() {
+        let mut g = SpotPanicGuard::new(SpotPanicConfig::default());
+        let t0 = 1_700_000_000_000i64;
+        // Seed trending candidate on tick 1.
+        for i in 0..=5 {
+            g.on_spot("BTC", dec!(100_000) + Decimal::from(i * 25), t0 + i * 2_000);
+        }
+        g.refresh_market_pattern(t0 + 10_000);
+        assert_eq!(g.market_pattern(), MarketPattern::Balanced);
+
+        // Reverse sharply on next tick so ER drops and candidate reverts to Balanced.
+        g.on_spot("BTC", dec!(100_000), t0 + 12_000);
+        g.refresh_market_pattern(t0 + 12_000);
+        assert_eq!(g.market_pattern(), MarketPattern::Balanced);
+        assert_eq!(g.pattern_false_switch_rollbacks(), 1);
+        assert!(g.take_pattern_transitions().is_empty());
+    }
 }

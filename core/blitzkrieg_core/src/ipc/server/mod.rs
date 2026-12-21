@@ -505,6 +505,8 @@ async fn handle_line(
         method::RISK_TRADING_WINDOWS_SET => {
             handlers::risk::handle_risk(method, core, peer, params).await
         }
+        method::RISK_SOUL_STATUS => handlers::risk::handle_risk(method, core, peer, params).await,
+        method::RISK_REJECTIONS => handlers::risk::handle_risk(method, core, peer, params).await,
         method::ROUND_DURATION_GET => {
             handlers::round::handle_round(method, core, peer, host, registry, data_plane, params)
                 .await
@@ -545,6 +547,9 @@ async fn handle_line(
                 }
                 r
             }
+        }
+        method::ORDER_FLOW_SNAPSHOT => {
+            handlers::order::handle_order(method, core, session, params).await
         }
         method::ORDER_CANCEL_REMAINING => {
             handlers::order::handle_order(method, core, session, params).await
@@ -797,6 +802,8 @@ async fn handle_line(
         }
         method::STRATEGY_AUTO_ROUTE_STATUS => handlers::se::handle_se(method, core, params).await,
         method::STRATEGY_AUTO_ROUTE_SET => handlers::se::handle_se(method, core, params).await,
+        method::STRATEGY_GRAVEYARD_STATUS => handlers::se::handle_se(method, core, params).await,
+        method::STRATEGY_GRAVEYARD_SET => handlers::se::handle_se(method, core, params).await,
         method::QUANT_TELEMETRY => handlers::se::handle_se(method, core, params).await,
         method::ENGINE_ROUND => {
             handlers::engine::handle_engine(method, core, registry, session, params).await

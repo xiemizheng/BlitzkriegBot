@@ -55,10 +55,7 @@ impl Core {
     /// switch off. To keep a strategy off across restarts, remove it from
     /// every account's set (the panel's 启用按钮 / `account.strategies.set`).
     pub fn set_strategy_enabled(&mut self, name: &str, enabled: bool) -> bool {
-        if enabled
-            && self.lifecycle_registry.state_of(name)
-                == crate::lifecycle_gate::LifecycleState::Retired
-        {
+        if enabled && self.lifecycle_registry.is_blocked_by_graveyard(name) {
             tracing::warn!(
                 target: "risk",
                 strategy = %name,
@@ -161,10 +158,7 @@ impl Core {
                 ),
             ));
         }
-        if enabled
-            && self.lifecycle_registry.state_of(trimmed)
-                == crate::lifecycle_gate::LifecycleState::Retired
-        {
+        if enabled && self.lifecycle_registry.is_blocked_by_graveyard(trimmed) {
             return Err(CoreError::new(
                 CoreErrorCode::RiskRejected,
                 format!(
@@ -459,24 +453,38 @@ impl Core {
             .to_string();
         let acct_id = crate::account::AccountId::from(target.as_str());
         self.accounts.require(&acct_id)?;
-        if let Some(db) = self.account_risk_db.clone() {
-            db.save_setting(
-                acct_id.as_str(),
+        if let Some(store) = self.store.as_deref() {
+            let scope = crate::store::AccountScope::new(&acct_id);
+            match store.put_setting(
+                scope,
                 AUTO_ROUTE_SETTING,
                 Some(if enabled { "true" } else { "false" }),
-            )
-            .map_err(|e| {
-                CoreError::new(
-                    CoreErrorCode::InvalidParams,
-                    format!("strategy.auto_route.set: SQLite 落盘失败（{e}）"),
-                )
-            })?;
+            ) {
+                Ok(crate::store::WriteOutcome::Persisted) => {}
+                Ok(crate::store::WriteOutcome::MemoryOnly { reason }) => {
+                    return Err(CoreError::new(
+                        CoreErrorCode::Internal,
+                        format!("strategy.auto_route.set: 存储拒绝落盘（{reason:?}）"),
+                    ));
+                }
+                Err(e) => {
+                    return Err(CoreError::new(
+                        CoreErrorCode::Internal,
+                        format!("strategy.auto_route.set: SQLite 落盘失败（{}）", e.message),
+                    ));
+                }
+            }
             let any_on = self
                 .accounts
                 .account_list()
                 .into_iter()
                 .any(|a| self.account_auto_route_enabled(Some(a.id.as_str())));
             self.spot_panic_guard.set_auto_route(any_on);
+        } else if self.account_risk_db.is_some() {
+            return Err(CoreError::new(
+                CoreErrorCode::Internal,
+                "strategy.auto_route.set: StoreApi 未挂载，拒绝绕过持久化".to_string(),
+            ));
         } else {
             self.spot_panic_guard.set_auto_route(enabled);
         }
@@ -503,10 +511,16 @@ impl Core {
     /// would activate right now (single source of truth shared between
     /// `strategy.auto_route.status` UI display and `apply_auto_strategy_routing_for`).
     pub fn preview_auto_route_targets(&mut self, now_ms: i64) -> Vec<String> {
-        self.compute_auto_route_targets(now_ms).0
+        self.compute_auto_route_preview(now_ms).target_strategies
     }
 
-    fn compute_auto_route_targets(&mut self, now_ms: i64) -> (Vec<String>, bool, Vec<String>) {
+    /// Read-only preview of both active target strategies and the strategies
+    /// suppressed by risk/EV/lifecycle filters for operator diagnostics.
+    pub fn preview_auto_route(&mut self, now_ms: i64) -> AutoRoutePreview {
+        self.compute_auto_route_preview(now_ms)
+    }
+
+    fn compute_auto_route_preview(&mut self, now_ms: i64) -> AutoRoutePreview {
         let all_installed: Vec<String> = self.strategy_names();
         let installed: std::collections::HashSet<String> = all_installed.iter().cloned().collect();
         let is_market_making = |name: &str| {
@@ -521,35 +535,63 @@ impl Core {
             .spot_panic_guard
             .is_liquidity_cliff_sleeping(now_ms)
             .is_some();
+        let base_pool: Vec<String> = self
+            .spot_panic_guard
+            .smart_route_target_pool(now_ms)
+            .into_iter()
+            .filter(|s| {
+                installed.contains(*s)
+                    && self.compatibility_refusal(s).is_none()
+                    && !is_market_making(s)
+            })
+            .map(|s| s.to_string())
+            .collect();
+        let mut filtered_strategies: Vec<AutoRouteFilteredStrategy> = Vec::new();
         let mut target: Vec<String> = if cliff_sleeping {
+            for strat in &base_pool {
+                filtered_strategies.push(AutoRouteFilteredStrategy {
+                    strategy: strat.clone(),
+                    reason: "liquidity_cliff".to_string(),
+                    detail: "liquidity_cliff_sleep".to_string(),
+                });
+            }
             Vec::new()
         } else {
-            self.spot_panic_guard
-                .smart_route_target_pool(now_ms)
-                .into_iter()
-                .filter(|s| {
-                    installed.contains(*s)
-                        && self.compatibility_refusal(s).is_none()
-                        && !is_market_making(s)
-                })
-                .map(|s| s.to_string())
-                .collect()
+            base_pool
         };
 
-        // Statistical EV refinement (24h window):
+        // Dynamic `mined_*` auto-routing: any installed, venue-compatible,
+        // non-MarketMaking `mined_*` Lua package (excluding empirically pruned
+        // `mined_mid_spot_accel`) joins the active Normal/Elevated target pool
+        // automatically (entering Probation at 0.25x via `lifecycle_registry`
+        // and still subject to the graveyard & toxic-pause filters below).
+        let is_unsure = self.spot_panic_guard.is_unsure();
+        if !is_unsure && !cliff_sleeping && !self.spot_panic_guard.is_panic() {
+            for strat in &all_installed {
+                if crate::lifecycle_gate::is_mined_strategy(strat)
+                    && strat != "mined_mid_spot_accel"
+                    && !is_market_making(strat)
+                    && self.compatibility_refusal(strat).is_none()
+                    && !target.iter().any(|t| t == strat)
+                {
+                    target.push(strat.clone());
+                }
+            }
+        }
+
+        // Statistical +EV promotion (24h window):
         // - Prefers `is_baseline` shadow evolution variants when Shadow Evolution
         //   is enabled and has active samples; automatically falls back to live
         //   verified closed trades (SQLite `trade_log` / in-memory closed book)
-        //   so low-spec VPS hosts with `shadow_engine=false` retain EV routing.
+        //   so low-spec VPS hosts with `shadow_engine=false` retain +EV promotion.
         // - Uses payoff-aware expectancy confidence (`pf >= 1.25`, `pnl > 0`, and
         //   either 90% one-sided mean-PnL LCB > 0 from trade variance or `pf >= 1.35`
         //   from shadow aggregates) instead of a payoff-blind win-rate floor that
         //   would block profitable <55% WR long-gamma strategies.
-        // - Demotes proven `-EV` strategies (`samples >= 12 && pf < 0.85` or
-        //   `samples >= 20 && pf < 0.95`, with `pnl < 0`), and allows an empty
-        //   target (sit flat) rather than forcing a known `-EV` strategy to bet.
-        let is_unsure = self.spot_panic_guard.is_unsure();
-        let mut all_demoted_negative_ev = false;
+        // - Negative-EV strategy retirement/blocking is owned exclusively by the
+        //   Strategy Graveyard (`lifecycle_registry`), so Auto-Route never applies
+        //   a duplicate 24h `-EV` demotion filter.
+        let mut all_filtered_out = false;
         if !is_unsure && !cliff_sleeping {
             const ROUTING_EV_WINDOW_SECS: i64 = 86_400;
             let variants = self.shadow_evolution_variants_window(ROUTING_EV_WINDOW_SECS, now_ms);
@@ -673,42 +715,41 @@ impl Core {
             }
             if !target.is_empty() {
                 let pre_count = target.len();
-                let filtered: Vec<String> = target
-                    .iter()
-                    .filter(|strat| {
-                        let lifecycle_retired = self.lifecycle_registry.state_of(strat)
-                            == crate::lifecycle_gate::LifecycleState::Retired;
-                        let toxic_paused = self
-                            .toxic_paused_until_ms
-                            .get(strat.as_str())
-                            .is_some_and(|&until| now_ms < until);
-                        if lifecycle_retired || toxic_paused {
-                            return false;
-                        }
-                        if let Some(&(samples, pf, pnl, _)) = baseline_by_strategy.get(*strat) {
-                            let severe_bleed_demote = samples >= 6
-                                && pnl <= rust_decimal_macros::dec!(-20)
-                                && pf < rust_decimal_macros::dec!(0.50);
-                            let hard_demote = samples >= 12
-                                && pnl < rust_decimal::Decimal::ZERO
-                                && pf < rust_decimal_macros::dec!(0.85);
-                            let soft_demote = samples >= 20
-                                && pnl < rust_decimal::Decimal::ZERO
-                                && pf < rust_decimal_macros::dec!(0.95);
-                            !(severe_bleed_demote || hard_demote || soft_demote)
-                        } else {
-                            true
-                        }
-                    })
-                    .cloned()
-                    .collect();
+                let mut filtered: Vec<String> = Vec::with_capacity(target.len());
+                for strat in &target {
+                    if self.lifecycle_registry.is_blocked_by_graveyard(strat) {
+                        filtered_strategies.push(AutoRouteFilteredStrategy {
+                            strategy: strat.clone(),
+                            reason: "lifecycle_retired".to_string(),
+                            detail: "retired_in_lifecycle_graveyard".to_string(),
+                        });
+                        continue;
+                    }
+                    if let Some(&until) = self.toxic_paused_until_ms.get(strat.as_str())
+                        && now_ms < until
+                    {
+                        let rem_secs = (until - now_ms + 999) / 1_000;
+                        filtered_strategies.push(AutoRouteFilteredStrategy {
+                            strategy: strat.clone(),
+                            reason: "toxic_paused".to_string(),
+                            detail: format!("remaining={rem_secs}s"),
+                        });
+                        continue;
+                    }
+                    filtered.push(strat.clone());
+                }
                 if filtered.is_empty() && pre_count > 0 {
-                    all_demoted_negative_ev = true;
+                    all_filtered_out = true;
                 }
                 target = filtered;
             }
         }
-        (target, all_demoted_negative_ev, all_installed)
+        AutoRoutePreview {
+            target_strategies: target,
+            filtered_strategies,
+            all_filtered_out,
+            all_installed,
+        }
     }
 
     pub fn apply_auto_strategy_routing_for(
@@ -747,11 +788,13 @@ impl Core {
             AUTO_ROUTE_EXEMPT.contains(&name) || (mm_live_allowed && is_market_making(name))
         };
 
-        let is_unsure = self.spot_panic_guard.is_unsure();
-        let (target, all_demoted_negative_ev, all_installed) =
-            self.compute_auto_route_targets(now_ms);
+        let is_fail_closed = self.spot_panic_guard.is_unsure() || self.spot_panic_guard.is_panic();
+        let preview = self.compute_auto_route_preview(now_ms);
+        let target = preview.target_strategies;
+        let all_filtered_out = preview.all_filtered_out;
+        let all_installed = preview.all_installed;
 
-        if target.is_empty() && !is_unsure && !all_demoted_negative_ev {
+        if target.is_empty() && !is_fail_closed && !all_filtered_out {
             return AutoRouteSyncReport {
                 regime,
                 applied: false,
@@ -900,6 +943,24 @@ pub struct AutoRouteSyncReport {
     pub kept_exits_only: Vec<String>,
 }
 
+/// Diagnostic record for one regime-eligible strategy filtered out by Smart Routing.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoRouteFilteredStrategy {
+    pub strategy: String,
+    pub reason: String,
+    pub detail: String,
+}
+
+/// Read-only Smart Routing preview including both selected targets and suppressed strategies.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AutoRoutePreview {
+    pub target_strategies: Vec<String>,
+    pub filtered_strategies: Vec<AutoRouteFilteredStrategy>,
+    pub all_filtered_out: bool,
+    pub all_installed: Vec<String>,
+}
+
 #[cfg(test)]
 pub(crate) fn wilson_lower_bound_90(
     win_rate: rust_decimal::Decimal,
@@ -955,8 +1016,16 @@ mod auto_route_tests {
         {
             let engine = core.engine.as_mut().expect("engine installed");
             for name in [
-                "reversion_fade_5m_maker",
+                "ask_exhaustion_5m_maker",
+                "elevated_vol_breakout_maker",
+                "vol_squeeze_5m_maker",
                 "obi_pressure_5m_maker",
+                "obi_velocity_5m_maker",
+                "mid_snapback_5m_maker",
+                "beta_diverge_5m_maker",
+                "mined_mid_spot_accel",
+                "mined_custom_test_maker",
+                "reversion_fade_5m_maker",
                 "elevated_mom_5m_maker",
                 "pair_tight_5m_maker",
                 "panic_dual_5m_maker",
@@ -970,38 +1039,50 @@ mod auto_route_tests {
             }
             engine.set_strategy_enabled("twap_sniper", true);
             engine.set_strategy_enabled("cross_venue_arb", true);
+            engine.set_strategy_enabled("reversion_fade_5m_maker", true);
             engine.set_strategy_enabled("panic_dual_5m_maker", true);
             engine.set_strategy_enabled("panic_crush_5m_maker", true);
         }
 
         let t0 = 1_700_000_000_000i64;
-        // Normal regime: enables pure Normal core makers + pair,
-        // disables elevated-only, panic-only & non-target twap_sniper, and leaves cross_venue_arb untouched.
+        // Normal regime: enables verified +EV Maker survivors + dynamically routed mined_*,
+        // disables pruned losers & twap_sniper, and leaves cross_venue_arb untouched.
         let r1 = core.apply_auto_strategy_routing("test", t0);
         assert!(r1.applied);
         assert_eq!(r1.regime, "normal_confidence");
         let en1 = core.enabled_strategy_names();
-        assert!(en1.contains(&"reversion_fade_5m_maker".to_string()));
+        assert!(en1.contains(&"ask_exhaustion_5m_maker".to_string()));
+        assert!(en1.contains(&"elevated_vol_breakout_maker".to_string()));
+        assert!(!en1.contains(&"vol_squeeze_5m_maker".to_string()));
         assert!(en1.contains(&"obi_pressure_5m_maker".to_string()));
-        assert!(en1.contains(&"pair_tight_5m_maker".to_string()));
+        assert!(en1.contains(&"obi_velocity_5m_maker".to_string()));
+        assert!(en1.contains(&"mined_custom_test_maker".to_string()));
+        assert!(!en1.contains(&"mid_snapback_5m_maker".to_string()));
+        assert!(!en1.contains(&"beta_diverge_5m_maker".to_string()));
+        assert!(!en1.contains(&"mined_mid_spot_accel".to_string()));
+        assert!(!en1.contains(&"reversion_fade_5m_maker".to_string()));
+        assert!(!en1.contains(&"pair_tight_5m_maker".to_string()));
         assert!(!en1.contains(&"elevated_mom_5m_maker".to_string()));
         assert!(!en1.contains(&"panic_dual_5m_maker".to_string()));
         assert!(!en1.contains(&"panic_crush_5m_maker".to_string()));
         assert!(!en1.contains(&"twap_sniper".to_string()));
         assert!(en1.contains(&"cross_venue_arb".to_string()));
 
-        // Trigger Extreme_Panic (-2.5% BTC drop in 1m) and advance tick -> automatic switch!
+        // Trigger Extreme_Panic (-2.5% BTC drop in 1m) and advance tick -> fail-closed empty pool!
         core.spot_panic_guard.on_spot("BTC", dec!(60000), t0);
         core.spot_panic_guard
             .on_spot("BTC", dec!(58500), t0 + 1_000);
         core.tick(t0 + 1_000).expect("tick");
         let en2 = core.enabled_strategy_names();
-        assert!(!en2.contains(&"reversion_fade_5m_maker".to_string()));
+        assert!(!en2.contains(&"ask_exhaustion_5m_maker".to_string()));
+        assert!(!en2.contains(&"elevated_vol_breakout_maker".to_string()));
+        assert!(!en2.contains(&"vol_squeeze_5m_maker".to_string()));
         assert!(!en2.contains(&"obi_pressure_5m_maker".to_string()));
+        assert!(!en2.contains(&"obi_velocity_5m_maker".to_string()));
+        assert!(!en2.contains(&"mined_custom_test_maker".to_string()));
+        assert!(!en2.contains(&"panic_dual_5m_maker".to_string()));
+        assert!(!en2.contains(&"pair_tight_5m_maker".to_string()));
         assert!(!en2.contains(&"twap_sniper".to_string()));
-        assert!(en2.contains(&"panic_dual_5m_maker".to_string()));
-        assert!(en2.contains(&"panic_crush_5m_maker".to_string()));
-        assert!(en2.contains(&"pair_tight_5m_maker".to_string()));
         assert!(en2.contains(&"cross_venue_arb".to_string()));
 
         // At +1800s (30m), feed a fresh flat spot tick so the anchor feed is live:
@@ -1014,17 +1095,27 @@ mod auto_route_tests {
             "low_liquidity",
             "should hold Elevated while 1h drawdown remains >= 2%"
         );
+        let en_elev = core.enabled_strategy_names();
+        assert!(en_elev.contains(&"ask_exhaustion_5m_maker".to_string()));
+        assert!(en_elev.contains(&"elevated_vol_breakout_maker".to_string()));
+        assert!(en_elev.contains(&"obi_pressure_5m_maker".to_string()));
+        assert!(en_elev.contains(&"obi_velocity_5m_maker".to_string()));
+        assert!(!en_elev.contains(&"vol_squeeze_5m_maker".to_string()));
+        assert!(en_elev.contains(&"mined_custom_test_maker".to_string()));
 
         // Once the 1h window cools (>3600s), feed a fresh flat spot tick and tick -> recovers back to Normal!
         core.spot_panic_guard
             .on_spot("BTC", dec!(58500), t0 + 3_662_000);
         core.tick(t0 + 3_662_000).expect("tick");
         let en3 = core.enabled_strategy_names();
-        assert!(en3.contains(&"reversion_fade_5m_maker".to_string()));
+        assert!(en3.contains(&"ask_exhaustion_5m_maker".to_string()));
+        assert!(en3.contains(&"elevated_vol_breakout_maker".to_string()));
+        assert!(!en3.contains(&"vol_squeeze_5m_maker".to_string()));
         assert!(en3.contains(&"obi_pressure_5m_maker".to_string()));
-        assert!(en3.contains(&"pair_tight_5m_maker".to_string()));
+        assert!(en3.contains(&"obi_velocity_5m_maker".to_string()));
+        assert!(en3.contains(&"mined_custom_test_maker".to_string()));
+        assert!(!en3.contains(&"reversion_fade_5m_maker".to_string()));
         assert!(!en3.contains(&"panic_dual_5m_maker".to_string()));
-        assert!(!en3.contains(&"panic_crush_5m_maker".to_string()));
         assert!(!en3.contains(&"twap_sniper".to_string()));
         assert!(en3.contains(&"cross_venue_arb".to_string()));
 
@@ -1032,9 +1123,12 @@ mod auto_route_tests {
         core.tick(t0 + 3_730_000).expect("tick stale -> unsure");
         assert_eq!(core.spot_panic_guard.regime_wire_name(), "unsure");
         let en4 = core.enabled_strategy_names();
-        assert!(!en4.contains(&"reversion_fade_5m_maker".to_string()));
+        assert!(!en4.contains(&"ask_exhaustion_5m_maker".to_string()));
+        assert!(!en4.contains(&"elevated_vol_breakout_maker".to_string()));
+        assert!(!en4.contains(&"vol_squeeze_5m_maker".to_string()));
         assert!(!en4.contains(&"obi_pressure_5m_maker".to_string()));
-        assert!(!en4.contains(&"pair_tight_5m_maker".to_string()));
+        assert!(!en4.contains(&"obi_velocity_5m_maker".to_string()));
+        assert!(!en4.contains(&"mined_custom_test_maker".to_string()));
         assert!(en4.contains(&"cross_venue_arb".to_string()));
     }
 
@@ -1050,14 +1144,23 @@ mod auto_route_tests {
         {
             let engine = core.engine.as_mut().expect("engine installed");
             for name in [
+                "ask_exhaustion_5m_maker",
+                "elevated_vol_breakout_maker",
+                "vol_squeeze_5m_maker",
+                "obi_pressure_5m_maker",
+                "obi_velocity_5m_maker",
+                "mid_snapback_5m_maker",
+                "beta_diverge_5m_maker",
+                "mined_mid_spot_accel",
+                "mined_custom_test_maker",
                 "trend_pullback_5m_maker",
                 "late_drift_5m_maker",
+                "elevated_agree_5m_maker",
+                "elevated_dual_5m_maker",
+                "elevated_snr_5m_maker",
                 "elevated_mom_5m_maker",
                 "reversion_fade_5m_maker",
-                "obi_pressure_5m_maker",
                 "btc_lead_lag_5m_taker",
-                "vol_squeeze_5m_maker",
-                "beta_diverge_5m_maker",
                 "pair_tight_5m_maker",
                 "passive_market_maker",
                 "unmanaged_custom_lab",
@@ -1072,15 +1175,22 @@ mod auto_route_tests {
         let preview_normal = core.preview_auto_route_targets(t0);
         let applied_normal = core.apply_auto_strategy_routing("test", t0);
         assert_eq!(preview_normal, applied_normal.target_strategies);
+        assert!(preview_normal.contains(&"ask_exhaustion_5m_maker".to_string()));
+        assert!(preview_normal.contains(&"elevated_vol_breakout_maker".to_string()));
+        assert!(!preview_normal.contains(&"vol_squeeze_5m_maker".to_string()));
+        assert!(preview_normal.contains(&"obi_pressure_5m_maker".to_string()));
+        assert!(preview_normal.contains(&"obi_velocity_5m_maker".to_string()));
+        assert!(preview_normal.contains(&"mined_custom_test_maker".to_string()));
+        assert!(!preview_normal.contains(&"mid_snapback_5m_maker".to_string()));
+        assert!(!preview_normal.contains(&"beta_diverge_5m_maker".to_string()));
+        assert!(!preview_normal.contains(&"mined_mid_spot_accel".to_string()));
+        assert!(!preview_normal.contains(&"reversion_fade_5m_maker".to_string()));
+        assert!(!preview_normal.contains(&"pair_tight_5m_maker".to_string()));
         assert!(!preview_normal.contains(&"passive_market_maker".to_string()));
         assert!(!preview_normal.contains(&"unmanaged_custom_lab".to_string()));
         assert!(!preview_normal.contains(&"trend_pullback_5m_maker".to_string()));
         assert!(!preview_normal.contains(&"late_drift_5m_maker".to_string()));
-        assert!(preview_normal.contains(&"reversion_fade_5m_maker".to_string()));
-        assert!(preview_normal.contains(&"obi_pressure_5m_maker".to_string()));
         assert!(!preview_normal.contains(&"btc_lead_lag_5m_taker".to_string()));
-        assert!(!preview_normal.contains(&"vol_squeeze_5m_maker".to_string()));
-        assert!(!preview_normal.contains(&"beta_diverge_5m_maker".to_string()));
 
         // Elevated regime (+1.2% 1m surge): preview must still match applied targets.
         core.spot_panic_guard.on_spot("BTC", dec!(60000), t0);
@@ -1090,8 +1200,17 @@ mod auto_route_tests {
         let preview_elev = core.preview_auto_route_targets(t0 + 5_000);
         let applied_elev = core.apply_auto_strategy_routing("test", t0 + 5_000);
         assert_eq!(preview_elev, applied_elev.target_strategies);
+        assert!(preview_elev.contains(&"ask_exhaustion_5m_maker".to_string()));
+        assert!(preview_elev.contains(&"elevated_vol_breakout_maker".to_string()));
+        assert!(preview_elev.contains(&"obi_pressure_5m_maker".to_string()));
+        assert!(preview_elev.contains(&"obi_velocity_5m_maker".to_string()));
+        assert!(!preview_elev.contains(&"vol_squeeze_5m_maker".to_string()));
+        assert!(preview_elev.contains(&"mined_custom_test_maker".to_string()));
         assert!(!preview_elev.contains(&"passive_market_maker".to_string()));
-        assert!(preview_elev.contains(&"elevated_mom_5m_maker".to_string()));
+        assert!(!preview_elev.contains(&"elevated_dual_5m_maker".to_string()));
+        assert!(!preview_elev.contains(&"elevated_snr_5m_maker".to_string()));
+        assert!(!preview_elev.contains(&"reversion_fade_5m_maker".to_string()));
+        assert!(!preview_elev.contains(&"elevated_mom_5m_maker".to_string()));
     }
 
     #[test]
@@ -1111,10 +1230,10 @@ mod auto_route_tests {
 
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let strategies_root = manifest_dir.join("../../user_layer/strategies_lua");
-        let normal_dir = strategies_root.join("late_drift_5m_maker");
-        let panic_dir = strategies_root.join("panic_dual_5m_maker");
+        let normal_dir = strategies_root.join("ask_exhaustion_5m_maker");
+        let alt_dir = strategies_root.join("obi_pressure_5m_maker");
         assert!(
-            normal_dir.is_dir() && panic_dir.is_dir(),
+            normal_dir.is_dir() && alt_dir.is_dir(),
             "expected strategy packages under {}",
             strategies_root.display()
         );
@@ -1131,27 +1250,27 @@ mod auto_route_tests {
         cfg.install_engine(&mut core).expect("engine install");
 
         let r_norm = core.load_lua_package_inner(&normal_dir, false);
-        let r_panic = core.load_lua_package_inner(&panic_dir, false);
+        let r_alt = core.load_lua_package_inner(&alt_dir, false);
         assert!(
             r_norm.contains("registered into the engine dispatch"),
             "normal load failed: {r_norm}"
         );
         assert!(
-            r_panic.contains("registered into the engine dispatch"),
-            "panic load failed: {r_panic}"
+            r_alt.contains("registered into the engine dispatch"),
+            "alt load failed: {r_alt}"
         );
 
         let default_id = AccountId::from("default");
-        // 1. Switch to Panic-only: drops `late_drift_5m_maker` and rewires overrides.
-        core.rebuild_account_scopes(&default_id, &["panic_dual_5m_maker".to_string()], &[]);
-        // 2. Recover to Normal/Elevated: re-instantiates `late_drift_5m_maker` from disk;
+        // 1. Switch to alt-only: drops `ask_exhaustion_5m_maker` and rewires overrides.
+        core.rebuild_account_scopes(&default_id, &["obi_pressure_5m_maker".to_string()], &[]);
+        // 2. Recover to `ask_exhaustion_5m_maker`: re-instantiates from disk;
         //    `rebuild_account_scopes` MUST rewire `holder_stop_overrides`.
-        core.rebuild_account_scopes(&default_id, &["late_drift_5m_maker".to_string()], &[]);
+        core.rebuild_account_scopes(&default_id, &["ask_exhaustion_5m_maker".to_string()], &[]);
 
         let t0 = 1_796_467_600_000i64;
         let pos = core.positions.open(
             OpenParams {
-                strategy: "late_drift_5m_maker".to_string(),
+                strategy: "ask_exhaustion_5m_maker".to_string(),
                 asset: "ETH".to_string(),
                 direction: SignalDirection::Up,
                 token_id: "tok-eth-up".to_string(),
@@ -1216,7 +1335,7 @@ mod auto_route_tests {
     }
 
     #[test]
-    fn auto_route_demotes_severe_bleeding_strategy_before_twelve_samples() {
+    fn auto_route_does_not_demote_for_24h_negative_ev_delegating_to_graveyard() {
         use rust_decimal::Decimal;
         let cfg = CoreConfig {
             dry_seed_balance: dec!(1000),
@@ -1227,7 +1346,7 @@ mod auto_route_tests {
         cfg.install_engine(&mut core).expect("engine install");
         {
             let engine = core.engine.as_mut().expect("engine installed");
-            for name in ["reversion_fade_5m_maker", "obi_pressure_5m_maker"] {
+            for name in ["ask_exhaustion_5m_maker", "obi_pressure_5m_maker"] {
                 engine
                     .register_user_strategy(Box::new(DummyStrategy { name }), "test".to_string())
                     .expect("register strategy");
@@ -1277,9 +1396,18 @@ mod auto_route_tests {
                     price_source: String::new(),
                 });
         }
-        let targets = core.preview_auto_route_targets(t0);
-        assert!(targets.contains(&"reversion_fade_5m_maker".to_string()));
-        assert!(!targets.contains(&"obi_pressure_5m_maker".to_string()));
+        let preview = core.preview_auto_route(t0);
+        assert!(
+            preview
+                .target_strategies
+                .contains(&"ask_exhaustion_5m_maker".to_string())
+        );
+        assert!(
+            preview
+                .target_strategies
+                .contains(&"obi_pressure_5m_maker".to_string())
+        );
+        assert!(preview.filtered_strategies.is_empty());
     }
 
     #[test]
@@ -1339,5 +1467,108 @@ mod auto_route_tests {
             !core.set_strategy_enabled("mined_probe_candidate", true),
             "retired strategy must not be re-enabled"
         );
+    }
+
+    #[test]
+    fn preview_auto_route_reports_filtered_reasons_for_retired_and_toxic_without_24h_neg_ev_demotion()
+     {
+        let cfg = CoreConfig {
+            dry_seed_balance: dec!(1000),
+            engine_enabled: true,
+            ..Default::default()
+        };
+        let mut core = Core::new(cfg.clone());
+        cfg.install_engine(&mut core).expect("engine install");
+        {
+            let engine = core.engine.as_mut().expect("engine installed");
+            for name in ["ask_exhaustion_5m_maker", "obi_pressure_5m_maker"] {
+                engine
+                    .register_user_strategy(Box::new(DummyStrategy { name }), "test".to_string())
+                    .expect("register strategy");
+            }
+        }
+        let t0 = 1_700_000_000_000_i64;
+        core.lifecycle_registry.set_operator_override(
+            "ask_exhaustion_5m_maker",
+            crate::lifecycle_gate::OperatorGateOverride {
+                force_retire: true,
+                reason: Some("test_retired".to_string()),
+                ..Default::default()
+            },
+        );
+        core.lifecycle_registry
+            .evaluate_and_apply("ask_exhaustion_5m_maker", &[], t0);
+        core.toxic_paused_until_ms
+            .insert("obi_pressure_5m_maker".to_string(), t0 + 45_000);
+
+        let preview = core.preview_auto_route(t0);
+        assert!(preview.target_strategies.is_empty());
+        assert!(preview.all_filtered_out);
+        assert!(preview.filtered_strategies.iter().any(|f| {
+            f.strategy == "ask_exhaustion_5m_maker" && f.reason == "lifecycle_retired"
+        }));
+        assert!(
+            preview
+                .filtered_strategies
+                .iter()
+                .any(|f| { f.strategy == "obi_pressure_5m_maker" && f.reason == "toxic_paused" })
+        );
+
+        // Clear retired + toxic states: 24h losing trades alone must NOT trigger
+        // negative_ev_demoted in Auto-Route (lifecycle/graveyard owns strategy retirement).
+        use rust_decimal::Decimal;
+        core.lifecycle_registry.reset_all();
+        core.toxic_paused_until_ms.clear();
+        for i in 0..8_i64 {
+            let pnl = dec!(-4.0);
+            core.positions
+                .push_closed_for_test(crate::position::ClosedPosition {
+                    id: format!("c-diag-{i}"),
+                    strategy: "obi_pressure_5m_maker".to_string(),
+                    asset: "BTC".to_string(),
+                    direction: crate::model::SignalDirection::Up,
+                    token_id: format!("tok-d-{i}"),
+                    condition_id: format!("cond-d-{i}"),
+                    entry_price: dec!(0.50),
+                    exit_price: dec!(0.10),
+                    shares: dec!(10),
+                    cost_usd: dec!(5),
+                    was_maker_entry: true,
+                    was_maker_exit: false,
+                    entry_fee_pct: Decimal::ZERO,
+                    exit_fee_pct: Decimal::ZERO,
+                    maker_rebate_usd: Decimal::ZERO,
+                    pnl_usd: pnl,
+                    pnl_pct: Decimal::ZERO,
+                    net_pnl_usd: pnl,
+                    net_pnl_pct: Decimal::ZERO,
+                    high_pnl_pct: Decimal::ZERO,
+                    low_pnl_pct: Decimal::ZERO,
+                    hold_time_sec: 20,
+                    exit_reason: crate::model::ExitReason::StopLoss,
+                    entered_at_ms: t0 - 60_000 + i * 1_000,
+                    exited_at_ms: t0 - 30_000 + i * 1_000,
+                    entry_role: crate::model::OrderRole::Maker,
+                    exit_role: crate::model::OrderRole::Taker,
+                    dust_shares: Decimal::ZERO,
+                    account_id: crate::model::default_account_id(),
+                    venue: "polymarket".to_string(),
+                    source: "venue".to_string(),
+                    original_fallback_price: None,
+                    price_source: String::new(),
+                });
+        }
+        let preview2 = core.preview_auto_route(t0);
+        assert!(
+            preview2
+                .target_strategies
+                .contains(&"ask_exhaustion_5m_maker".to_string())
+        );
+        assert!(
+            preview2
+                .target_strategies
+                .contains(&"obi_pressure_5m_maker".to_string())
+        );
+        assert!(preview2.filtered_strategies.is_empty());
     }
 }

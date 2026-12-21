@@ -265,11 +265,8 @@ impl AssetFairState {
         let dur_ms = dur_sec.saturating_mul(1_000);
         let slot_idx = if round_slot <= 0 {
             now_ms / dur_ms
-        } else if round_slot >= 1_000_000_000 {
-            // Unix-seconds start timestamp -> convert to integer slot index.
-            round_slot / dur_sec
         } else {
-            round_slot
+            crate::round_id::round_slot_index(round_slot, dur_sec)
         };
         self.strikes.get(&(dur_sec, slot_idx)).copied()
     }
@@ -619,11 +616,7 @@ impl AsianFairValueEngine {
         if key.is_empty() {
             return;
         }
-        let slot_idx = if round_slot >= 1_000_000_000 {
-            round_slot / round_duration_sec
-        } else {
-            round_slot
-        };
+        let slot_idx = crate::round_id::round_slot_index(round_slot, round_duration_sec);
         let st = self.assets.entry(key).or_default();
         st.strikes.insert(
             (round_duration_sec, slot_idx),
@@ -790,6 +783,24 @@ impl AsianFairValueEngine {
             0.0
         };
         (adverse >= threshold_bps).then_some(adverse)
+    }
+
+    /// Round-open strike price `K` captured for `(asset, round_duration_sec, round_slot)`,
+    /// if observed near round open or explicitly seeded.
+    pub fn strike_for_round(
+        &self,
+        asset: &str,
+        round_duration_sec: i64,
+        round_slot: i64,
+        now_ms: i64,
+    ) -> Option<Decimal> {
+        let key = asset.trim().to_ascii_uppercase();
+        let st = self.assets.get(&key)?;
+        let rec = st.lookup_strike(round_duration_sec, round_slot, now_ms)?;
+        if !rec.price.is_finite() || rec.price <= 0.0 {
+            return None;
+        }
+        Decimal::from_f64(rec.price)
     }
 
     /// Analytical fat-tailed fair win probability for a default 5m binary Up/Down
@@ -1127,6 +1138,10 @@ mod tests {
             .expect("official strike available");
         assert!(official.strike_official);
         assert!((official.strike - 60_000.0).abs() < 1e-6);
+        assert_eq!(
+            fv.strike_for_round("BTC", 300, slot, t_open + 3_000),
+            Some(dec!(60000))
+        );
 
         // Booting mid-round (+90s past open) for an unseen asset fails closed (`None`).
         fv.on_twap_spot("ETH", dec!(3000), t_open + 90_000);
@@ -1135,6 +1150,7 @@ mod tests {
                 .is_none(),
             "mid-round boot must not fabricate an open strike"
         );
+        assert_eq!(fv.strike_for_round("ETH", 300, slot, t_open + 90_000), None);
     }
 
     #[test]

@@ -66,6 +66,10 @@ impl Core {
         let mut has_job: HashSet<String> = HashSet::new();
         let jobs = self.exit_jobs_from_strategy_intents(sell_intents, &mut has_job, now_ms);
         self.submit_exit_jobs(jobs, now_ms);
+        // Immediately merge any complete UP+DOWN pair created by a same-cycle
+        // synthetic hedge-exit before the next 25ms tick can re-emit a strategy
+        // close intent on the original leg and tear the locked pair apart.
+        self.auto_merge_hedge_exit_pairs(now_ms);
     }
 
     /// Resolve strategy-signal close intents into [`ExitJob`]s: the intent half
@@ -108,6 +112,16 @@ impl Core {
             };
             if !has_job.insert(pos.id.clone()) {
                 continue; // an automated/policy exit already closes it this cycle
+            }
+            if self.is_already_paired_hedge_exit_position(&pos) {
+                tracing::debug!(
+                    target: "exit",
+                    position_id = %pos.id,
+                    token = %pos.token_id,
+                    strategy = %pos.strategy,
+                    "strategy exit skipped: position is already hedge-paired awaiting auto-merge"
+                );
+                continue;
             }
             // Best bid only. A missing or stale bid must not fall through to
             // the mid or to `current_price` (a display mark). The strategy
@@ -482,6 +496,22 @@ impl Core {
             // flight for this position's partner token, wait for it instead of
             // double-selling.
             if exit_cfg.hedge_exit_enabled {
+                if self
+                    .positions
+                    .open_positions()
+                    .iter()
+                    .find(|p| p.id == job.position_id && p.account_id == job.account_id)
+                    .is_some_and(|p| self.is_already_paired_hedge_exit_position(p))
+                {
+                    tracing::debug!(
+                        target: "exit",
+                        position_id = %job.position_id,
+                        token = %job.token,
+                        reason = ?job.reason,
+                        "submit_exit_jobs skipped direct SELL: position is already hedge-paired awaiting auto-merge"
+                    );
+                    continue;
+                }
                 if self.has_live_hedge_exit_buy(&job) {
                     continue;
                 }
@@ -490,6 +520,14 @@ impl Core {
                 }
                 if let Some(hedge_order) = self.try_build_hedge_exit_order(&job, size, now_ms) {
                     if let Err(e) = self.place(hedge_order, 0, now_ms) {
+                        self.emit_error(e);
+                    } else {
+                        continue;
+                    }
+                } else if let Some(escape_order) =
+                    self.try_build_hedge_maker_escape_order(&job, size, now_ms)
+                {
+                    if let Err(e) = self.place(escape_order, -1, now_ms) {
                         self.emit_error(e);
                     } else {
                         continue;
@@ -529,6 +567,34 @@ impl Core {
                 self.emit_error(e);
             }
         }
+    }
+
+    /// True when a non-hedge, non-`pair_` open position under an account with
+    /// `hedge_exit_enabled == true` already has an open opposite-direction leg
+    /// on the same `(account_id, condition_id)` awaiting `auto_merge_hedge_exit_pairs`.
+    /// Prevents a subsequent exit tick from falling through to a direct Taker SELL
+    /// and tearing apart the locked `$1.00` complete set.
+    fn is_already_paired_hedge_exit_position(&self, pos: &OpenPosition) -> bool {
+        if pos.condition_id.is_empty()
+            || crate::position::is_hedge_strategy(&pos.strategy)
+            || pos.strategy.starts_with("pair_")
+        {
+            return false;
+        }
+        if !self.exit_config_for(&pos.account_id).hedge_exit_enabled {
+            return false;
+        }
+        let partner_token = self.resolve_partner_token_for_position(pos);
+        self.positions.open_positions().iter().any(|other| {
+            other.id != pos.id
+                && other.account_id == pos.account_id
+                && other.condition_id == pos.condition_id
+                && other.shares > Decimal::ZERO
+                && (other.direction != pos.direction
+                    || partner_token
+                        .as_deref()
+                        .is_some_and(|tok| other.token_id == tok))
+        })
     }
 
     /// Resolve the opposite binary token ID for an open position (preferring
@@ -574,7 +640,8 @@ impl Core {
                 o.status.is_live()
                     && !o.cancel_requested
                     && o.account_id == job.account_id
-                    && o.internal_key.starts_with("exit-hedge:")
+                    && (o.internal_key.starts_with("exit-hedge:")
+                        || o.internal_key.starts_with("exit-hedge-escape:"))
             })
     }
 
@@ -693,6 +760,21 @@ impl Core {
         if opp_worst_ask <= Decimal::ZERO || opp_worst_ask >= Decimal::ONE {
             return None;
         }
+        let opp_best_ask = opp_book.best_ask().unwrap_or(opp_vwap);
+        let opp_impact = (opp_vwap - opp_best_ask).max(Decimal::ZERO);
+        if opp_impact > crate::exit_policy::DEFAULT_HEDGE_EXIT_MAX_OPP_IMPACT {
+            tracing::debug!(
+                target: "exit",
+                position_id = %job.position_id,
+                partner_token = %partner_token,
+                opp_best_ask = %opp_best_ask,
+                opp_vwap = %opp_vwap.round_dp(4),
+                opp_impact = %opp_impact.round_dp(4),
+                cap = %crate::exit_policy::DEFAULT_HEDGE_EXIT_MAX_OPP_IMPACT,
+                "hedge-exit taker rejected: opposite-leg sweep impact exceeds cap"
+            );
+            return None;
+        }
         let fees = crate::exit_policy::fee_schedule();
         let hedge_fee = fees.fee_per_share(opp_vwap);
         let hedge_net = Decimal::ONE - opp_vwap - hedge_fee;
@@ -707,17 +789,56 @@ impl Core {
             .get(&job.token)
             .and_then(|b| b.sell_sweep_vwap(size))
             .map(|(sell_vwap, _)| sell_vwap - fees.fee_per_share(sell_vwap));
+        let combined_cost = pos.entry_price + opp_vwap + hedge_fee;
+        if combined_cost > crate::exit_policy::DEFAULT_HEDGE_EXIT_MAX_COMBINED_COST
+            && (sell_net.is_none() || opp_vwap >= Decimal::new(90, 2))
+        {
+            tracing::debug!(
+                target: "exit",
+                position_id = %job.position_id,
+                partner_token = %partner_token,
+                entry_price = %pos.entry_price,
+                opp_vwap = %opp_vwap.round_dp(4),
+                combined_cost = %combined_cost.round_dp(4),
+                cap = %crate::exit_policy::DEFAULT_HEDGE_EXIT_MAX_COMBINED_COST,
+                "hedge-exit taker rejected: combined cost exceeds cap"
+            );
+            return None;
+        }
+        if sell_net.is_some()
+            && combined_cost > crate::exit_policy::DEFAULT_HEDGE_EXIT_LIQUID_MAX_COMBINED_COST
+        {
+            tracing::debug!(
+                target: "exit",
+                position_id = %job.position_id,
+                partner_token = %partner_token,
+                entry_price = %pos.entry_price,
+                opp_vwap = %opp_vwap.round_dp(4),
+                combined_cost = %combined_cost.round_dp(4),
+                cap = %crate::exit_policy::DEFAULT_HEDGE_EXIT_LIQUID_MAX_COMBINED_COST,
+                "hedge-exit taker rejected on liquid bid: loss-state reverse merge exceeds cap"
+            );
+            return None;
+        }
         let is_emergency_stop = matches!(
             job.reason,
             ExitReason::StopLoss | ExitReason::ThesisDeathExit | ExitReason::ForceExit
         );
+        let is_profit_lock = matches!(
+            job.reason,
+            ExitReason::TrailingStop | ExitReason::BreakevenLock | ExitReason::RatchetFloor
+        );
         if let Some(direct_sell_net) = sell_net {
             // Emergency stops route to opposite-leg BUY on a tie (>=) for
-            // immediate risk-off fill certainty during live bid-pulling.
-            // Profit-side exits require strictly better net proceeds (>)
-            // so capital is not locked until settlement for zero price edge.
+            // immediate fill certainty. Non-emergency pullback profit-locks
+            // require a strict edge margin over liquid direct SELL to avoid
+            // opposite-leg fee churn on symmetric books (while still rescuing
+            // immediately when held bid is hollow).
             let hedge_wins = if is_emergency_stop {
                 hedge_net >= direct_sell_net
+            } else if is_profit_lock {
+                hedge_net
+                    >= direct_sell_net + crate::exit_policy::DEFAULT_HEDGE_EXIT_PROFIT_LOCK_MIN_EDGE
             } else {
                 hedge_net > direct_sell_net
             };
@@ -774,6 +895,206 @@ impl Core {
         })
     }
 
+    /// Maker escape hatch for protective exits (`StopLoss | ThesisDeathExit | ForceExit`)
+    /// when the held leg's bid book is hollow (`sell_sweep_vwap(size).is_none()`) and
+    /// Taker hedge-exit was rejected (e.g., opposite-leg sweep impact or combined cost
+    /// exceeded hard caps). Posts a 0%-fee post-only `FillPolicy::Maker` opposite-leg
+    /// BUY capped strictly inside `DEFAULT_HEDGE_EXIT_MAX_COMBINED_COST` and below
+    /// `opp_best_ask` so the opposite leg can absorb bounces without blowing up cost.
+    pub(crate) fn try_build_hedge_maker_escape_order(
+        &self,
+        job: &ExitJob,
+        size: Decimal,
+        now_ms: i64,
+    ) -> Option<OrderRequest> {
+        if size <= Decimal::ZERO
+            || !matches!(
+                job.reason,
+                ExitReason::StopLoss | ExitReason::ThesisDeathExit | ExitReason::ForceExit
+            )
+        {
+            return None;
+        }
+        let held_bid_hollow = self
+            .books
+            .get(&job.token)
+            .and_then(|b| b.sell_sweep_vwap(size))
+            .is_none();
+        if !held_bid_hollow {
+            return None;
+        }
+        let pos = self
+            .positions
+            .open_positions()
+            .iter()
+            .find(|p| p.id == job.position_id && p.account_id == job.account_id)?
+            .clone();
+        if pos.condition_id.is_empty()
+            || crate::position::is_hedge_strategy(&pos.strategy)
+            || pos.strategy.starts_with("pair_")
+        {
+            return None;
+        }
+        let partner_token = self.resolve_partner_token_for_position(&pos)?;
+        let already_paired = self.positions.open_positions().iter().any(|other| {
+            other.account_id == pos.account_id
+                && other.condition_id == pos.condition_id
+                && other.shares > Decimal::ZERO
+                && (other.token_id == partner_token || other.direction != pos.direction)
+        });
+        if already_paired {
+            return None;
+        }
+        if self
+            .ome
+            .live_for(&partner_token, Side::Buy)
+            .into_iter()
+            .any(|o| o.status.is_live() && !o.cancel_requested && o.account_id == job.account_id)
+        {
+            return None;
+        }
+        let escape_key = format!(
+            "exit-hedge-escape:{}:{}:{:?}",
+            job.account_id.as_str(),
+            job.token,
+            job.reason
+        );
+        if self.placement_blocked(&escape_key, now_ms) {
+            return None;
+        }
+        let exit_cfg = self.exit_config_for(&job.account_id);
+        let opp_book = self.books.get(&partner_token)?;
+        if exit_cfg.max_book_age_sec > 0
+            && opp_book.received_ms > 0
+            && now_ms.saturating_sub(opp_book.received_ms) > exit_cfg.max_book_age_sec * 1_000
+        {
+            return None;
+        }
+        let one_cent = Decimal::new(1, 2);
+        let opp_best_ask = opp_book.best_ask().filter(|px| *px > one_cent)?;
+        let cost_cap_px =
+            (crate::exit_policy::DEFAULT_HEDGE_EXIT_MAX_COMBINED_COST - pos.entry_price - one_cent)
+                .min(Decimal::new(95, 2));
+        let target_px = (opp_best_ask - one_cent).min(cost_cap_px).round_dp(2);
+        if target_px < Decimal::new(3, 2) || target_px >= opp_best_ask {
+            return None;
+        }
+        let required_cash = target_px * size;
+        let available_cash = self.accounts.ledger_of(&job.account_id).ok()?.available();
+        if available_cash < required_cash {
+            return None;
+        }
+        let opp_direction = if job.direction.eq_ignore_ascii_case("up") {
+            "down".to_string()
+        } else {
+            "up".to_string()
+        };
+        tracing::info!(
+            target: "exit",
+            position_id = %job.position_id,
+            token = %job.token,
+            partner_token = %partner_token,
+            reason = ?job.reason,
+            size = %size,
+            target_px = %target_px,
+            opp_best_ask = %opp_best_ask,
+            "hedge-exit Maker escape hatch placed on opposite leg (0% fee, hollow held bid)"
+        );
+        Some(OrderRequest {
+            token_id: partner_token,
+            condition_id: job.condition_id.clone(),
+            side: Side::Buy,
+            mode: FillPolicy::Maker,
+            price: target_px,
+            size,
+            internal_key: escape_key,
+            strategy: job.strategy.clone(),
+            asset: job.asset.clone(),
+            direction: opp_direction,
+            round_slot: pos.round_slot,
+            account_id: job.account_id.clone(),
+        })
+    }
+
+    /// True when at least 3 sibling crypto assets (excluding `pos.asset`) in
+    /// the same round are decisively decided AGAINST `pos.direction`, judged by
+    /// either sibling opposite-leg `best_bid >= opp_bid_thresh` OR sibling spot
+    /// displacement against `pos.direction` by `>= spot_bps` vs round open.
+    pub(crate) fn is_counter_consensus_against(
+        &self,
+        pos: &OpenPosition,
+        now_ms: i64,
+        opp_bid_thresh: Decimal,
+        spot_bps: f64,
+    ) -> bool {
+        let held_asset = pos.asset.trim().to_ascii_uppercase();
+        if held_asset.is_empty() {
+            return false;
+        }
+        let held_is_up = pos.direction == SignalDirection::Up;
+        let dur_sec = self.position_eff_round_sec(pos.account_id.as_str(), pos);
+        let eff_dur = if dur_sec > 0 { dur_sec } else { 300 };
+
+        let mut sibling_decided: HashMap<String, bool> = HashMap::new();
+
+        for (asset, against_bps) in self.spot_panic_guard.sibling_spot_against_bps(
+            &held_asset,
+            held_is_up,
+            pos.round_slot,
+            eff_dur,
+            now_ms,
+        ) {
+            let entry = sibling_decided.entry(asset).or_insert(false);
+            if against_bps >= spot_bps {
+                *entry = true;
+            }
+        }
+
+        if let Some(engine) = self.engine.as_ref() {
+            let max_book_age_ms = self
+                .exit_config_for(&pos.account_id)
+                .max_book_age_sec
+                .saturating_mul(1_000);
+            for m in engine.scanner().markets() {
+                let m_asset = m.asset.trim().to_ascii_uppercase();
+                if m_asset.is_empty() || m_asset == held_asset {
+                    continue;
+                }
+                let m_dur = if m.round_duration_sec > 0 {
+                    m.round_duration_sec
+                } else {
+                    eff_dur
+                };
+                if m_dur != eff_dur {
+                    continue;
+                }
+                if pos.round_slot > 0 && m.round_slot > 0 && m.round_slot != pos.round_slot {
+                    continue;
+                }
+                let opp_tok = if held_is_up {
+                    &m.down_token_id
+                } else {
+                    &m.up_token_id
+                };
+                if let Some(book) = self.books.get(opp_tok) {
+                    let fresh = max_book_age_ms <= 0
+                        || book.received_ms <= 0
+                        || now_ms.saturating_sub(book.received_ms) <= max_book_age_ms;
+                    if fresh && let Some(bid) = book.best_bid() {
+                        let entry = sibling_decided.entry(m_asset).or_insert(false);
+                        if bid >= opp_bid_thresh {
+                            *entry = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let tracked = sibling_decided.len();
+        let decided_against = sibling_decided.values().filter(|&&d| d).count();
+        tracked >= 3 && decided_against >= 3
+    }
+
     /// Phase 2 Profit-Hedge Maker Escape Hatch ("盈利单预挂 0% 手续费对手腿 Maker 保险单"):
     ///
     /// When `hedge_exit_enabled` is on for an account:
@@ -804,9 +1125,11 @@ impl Core {
                 o.status.is_live()
                     && !o.cancel_requested
                     && o.side == Side::Buy
-                    && o.internal_key.starts_with("exit-hedge-maker:")
+                    && (o.internal_key.starts_with("exit-hedge-maker:")
+                        || o.internal_key.starts_with("exit-hedge-escape:"))
             })
             .filter_map(|o| {
+                let is_escape = o.internal_key.starts_with("exit-hedge-escape:");
                 let exit_cfg = self.exit_config_for(&o.account_id);
                 if !exit_cfg.hedge_exit_enabled {
                     return Some((o.order_id.clone(), None));
@@ -851,14 +1174,16 @@ impl Core {
                 if exiting {
                     return Some((o.order_id.clone(), Some(pos.id.clone())));
                 }
-                let held_mark = self
-                    .books
-                    .get(&pos.token_id)
-                    .and_then(|b| b.best_bid())
-                    .filter(|px| *px > Decimal::ZERO)
-                    .unwrap_or_else(|| pos.mark_or_zero());
-                if pos.entry_price <= Decimal::ZERO || held_mark <= pos.entry_price {
-                    return Some((o.order_id.clone(), Some(pos.id.clone())));
+                if !is_escape {
+                    let held_mark = self
+                        .books
+                        .get(&pos.token_id)
+                        .and_then(|b| b.best_bid())
+                        .filter(|px| *px > Decimal::ZERO)
+                        .unwrap_or_else(|| pos.mark_or_zero());
+                    if pos.entry_price <= Decimal::ZERO || held_mark <= pos.entry_price {
+                        return Some((o.order_id.clone(), Some(pos.id.clone())));
+                    }
                 }
                 None
             })
@@ -961,13 +1286,23 @@ impl Core {
                 continue;
             };
             // Target held-leg take-profit price: prefer strategy's explicit
-            // `target_exit_price`, then `take_profit_pct`, then `ceiling_tp_price`,
-            // falling back to +25% above entry.
-            let tp_held = if let Some(t) = pos
+            // `target_exit_price`; for hold-to-settlement strategies let rising
+            // winners ride toward 0.90 (preserving +100%..+260% right-tail
+            // convexity on cheap options) instead of hard-capping at +100%.
+            let effective_exit_cfg = if holds_to_settlement {
+                exit_cfg.holder_view()
+            } else {
+                exit_cfg.clone()
+            };
+            let explicit_target = pos
                 .target_exit_price
-                .filter(|t| *t > pos.entry_price && *t < Decimal::ONE)
-            {
+                .filter(|t| *t > pos.entry_price && *t < Decimal::ONE);
+            let tp_held = if let Some(t) = explicit_target {
                 t
+            } else if holds_to_settlement {
+                Decimal::new(90, 2)
+                    .max(pos.entry_price + one_cent)
+                    .min(max_px)
             } else if exit_cfg.take_profit_pct > Decimal::ZERO {
                 (pos.entry_price * (Decimal::ONE + exit_cfg.take_profit_pct / Decimal::ONE_HUNDRED))
                     .min(max_px)
@@ -978,15 +1313,51 @@ impl Core {
             } else {
                 (pos.entry_price * Decimal::new(125, 2)).min(max_px)
             };
-            let tp_opp = (Decimal::ONE - tp_held).round_dp(2);
-            // Guarantee strictly positive locked profit (`entry + opp <= 0.99`),
-            // strictly passive post-only resting (`opp < opp_best_ask`), and
-            // skip `$0.01-$0.02` opposite-leg penny floors where holding to
-            // `$1.00` expiry avoids paying nuisance drag on near-certain wins.
+            let base_tp_opp = (Decimal::ONE - tp_held).round_dp(2);
+            // Guarantee strictly positive NET locked profit after any Taker entry
+            // fee (`entry + opp + entry_fee <= 0.99`), strictly passive post-only
+            // resting (`opp < opp_best_ask`), and skip `$0.01-$0.02` opposite-leg
+            // penny floors where holding to `$1.00` expiry avoids nuisance drag.
             let min_maker_opp_px = Decimal::new(3, 2);
-            let max_profit_opp = Decimal::ONE - pos.entry_price - one_cent;
+            let fees = crate::exit_policy::fee_schedule();
+            let entry_fee_per_share = if pos.was_maker_entry {
+                Decimal::ZERO
+            } else if pos.flows.opened_shares > Decimal::ZERO
+                && pos.flows.entry_fee_usd > Decimal::ZERO
+            {
+                pos.flows.entry_fee_usd / pos.flows.opened_shares
+            } else {
+                fees.fee_per_share(pos.entry_price)
+            };
+            let max_profit_opp =
+                (Decimal::ONE - pos.entry_price - entry_fee_per_share - one_cent).round_dp(2);
             let post_only_cap = opp_best_ask - one_cent;
-            let target_px = tp_opp.min(max_profit_opp).min(post_only_cap);
+            // Calibrated two-stage 0%-fee profit-hedge Maker approach:
+            // - Uninterrupted runners below `+75%` keep resting passively at
+            //   `base_tp_opp` so normal low-profit breathing does not cap upside.
+            // - Stage 1 (pullback lock): once peak gain reaches `+35%` and live
+            //   gain pulls back by `>= 10pp` from peak, step immediately to
+            //   `opp_best_ask - 0.01` (capped by `max_profit_opp`) to bank 0%-fee
+            //   net profit before a reversal runs into stop-loss.
+            // - Stage 2 (direct lock): once unrealized gain reaches `+75%` or
+            //   held mark surges near `$1.00` (`>= 0.85`), step immediately while
+            //   momentum is still pushing the opposite leg into our passive bid.
+            let (direct_arm_pct, pullback_arm_pct, pullback_drop_pct) =
+                crate::exit_policy::profit_hedge_maker_thresholds(&pos.strategy);
+            let peak_pnl_pct = pos.state.high_pnl_pct.max(pnl_pct);
+            let pullback_maker_armed = effective_exit_cfg.trailing_enabled
+                && peak_pnl_pct >= pullback_arm_pct
+                && (peak_pnl_pct - pnl_pct) >= pullback_drop_pct;
+            let profit_maker_armed = effective_exit_cfg.trailing_enabled
+                && (peak_pnl_pct >= direct_arm_pct || pullback_maker_armed);
+            let near_settlement_lock =
+                pos.entry_price < Decimal::new(80, 2) && held_mark >= Decimal::new(85, 2);
+            let dynamic_opp = if profit_maker_armed || near_settlement_lock {
+                base_tp_opp.max(post_only_cap)
+            } else {
+                base_tp_opp
+            };
+            let target_px = dynamic_opp.min(max_profit_opp).min(post_only_cap);
             if target_px < min_maker_opp_px
                 || target_px >= opp_best_ask
                 || pos.entry_price + target_px > max_px
@@ -1112,7 +1483,7 @@ impl Core {
             return;
         }
         let mut seen: HashSet<(AccountId, String)> = HashSet::new();
-        let mut candidates: Vec<(String, String)> = Vec::new();
+        let mut candidates: Vec<(AccountId, String, String)> = Vec::new();
         for pos in open_snapshot {
             if pos.shares <= Decimal::ZERO
                 || pos.condition_id.is_empty()
@@ -1137,12 +1508,19 @@ impl Core {
             });
             if has_opposite {
                 seen.insert(key);
-                candidates.push((pos.condition_id.clone(), pos.token_id.clone()));
+                candidates.push((
+                    pos.account_id.clone(),
+                    pos.condition_id.clone(),
+                    pos.token_id.clone(),
+                ));
             }
         }
 
-        for (condition_id, sample_token_id) in candidates {
-            let Some(outcome) = self.positions.merge_condition(&condition_id, now_ms) else {
+        for (account_id, condition_id, sample_token_id) in candidates {
+            let Some(outcome) =
+                self.positions
+                    .merge_condition_for_account(&account_id, &condition_id, now_ms)
+            else {
                 continue;
             };
             if outcome.pairs_merged > Decimal::ZERO {
@@ -1194,6 +1572,9 @@ mod hedge_exit_tests {
     fn make_dry_core_with_balance(balance: Decimal, hedge_exit_enabled: bool) -> Core {
         let mut cfg = CoreConfig {
             dry_seed_balance: balance,
+            trade_log_path: None,
+            order_log_path: None,
+            position_log_path: None,
             ..Default::default()
         };
         cfg.positions.exit.hedge_exit_enabled = hedge_exit_enabled;
@@ -1598,6 +1979,9 @@ mod hedge_exit_tests {
     fn locked_hedge_exit_pair_does_not_block_same_asset_entry_cap() {
         let mut cfg = CoreConfig {
             dry_seed_balance: dec!(100),
+            trade_log_path: None,
+            order_log_path: None,
+            position_log_path: None,
             ..Default::default()
         };
         cfg.positions.exit.hedge_exit_enabled = true;
@@ -1713,6 +2097,966 @@ mod hedge_exit_tests {
         assert_eq!(
             total_orders, 1,
             "rapid 15ms flicker must not churn exit-hedge-maker orders inside 2s cooldown"
+        );
+    }
+
+    #[test]
+    fn hedge_exit_profit_locks_require_edge_on_liquid_tie_but_rescue_on_hollow_bid() {
+        let mut core = make_dry_core_with_balance(dec!(100), true);
+        let pos_id = seed_open_up_position(&mut core, dec!(20));
+        // Exact tie on profitable pullback with liquid held bid: held bid = 0.60,
+        // opposite ask = 0.40 (identical net proceeds -> fall back to direct SELL
+        // to avoid opposite-leg Taker fee churn and unnecessary Merge cycles).
+        core.book_snapshot(
+            "tok_up",
+            vec![(dec!(0.60), dec!(100))],
+            vec![(dec!(0.61), dec!(100))],
+            10_000,
+        );
+        core.book_snapshot(
+            "tok_dn",
+            vec![(dec!(0.39), dec!(100))],
+            vec![(dec!(0.40), dec!(100))],
+            10_000,
+        );
+        for reason in [
+            ExitReason::TrailingStop,
+            ExitReason::BreakevenLock,
+            ExitReason::RatchetFloor,
+        ] {
+            let mut job = make_stop_job(&pos_id);
+            job.reason = reason;
+            assert!(
+                core.try_build_hedge_exit_order(&job, dec!(20), 10_000)
+                    .is_none(),
+                "{reason:?} must fall back to liquid direct SELL on an exact tie"
+            );
+        }
+
+        // When opposite ask offers a real net edge (0.39 -> 1c better), route to hedge BUY.
+        core.book_snapshot(
+            "tok_dn",
+            vec![(dec!(0.38), dec!(100))],
+            vec![(dec!(0.39), dec!(100))],
+            10_500,
+        );
+        let mut edge_job = make_stop_job(&pos_id);
+        edge_job.reason = ExitReason::TrailingStop;
+        let edge_req = core
+            .try_build_hedge_exit_order(&edge_job, dec!(20), 10_500)
+            .expect("TrailingStop must route to hedge BUY when net edge clears threshold");
+        assert_eq!(edge_req.token_id, "tok_dn");
+        assert_eq!(edge_req.side, Side::Buy);
+
+        // When held bid book is hollow, profit-lock exits rescue immediately via hedge BUY.
+        core.book_snapshot(
+            "tok_up",
+            vec![(dec!(0.60), dec!(5))],
+            vec![(dec!(0.61), dec!(100))],
+            11_000,
+        );
+        core.book_snapshot(
+            "tok_dn",
+            vec![(dec!(0.39), dec!(100))],
+            vec![(dec!(0.40), dec!(100))],
+            11_000,
+        );
+        let mut hollow_job = make_stop_job(&pos_id);
+        hollow_job.reason = ExitReason::BreakevenLock;
+        let hollow_req = core
+            .try_build_hedge_exit_order(&hollow_job, dec!(20), 11_000)
+            .expect("BreakevenLock must still rescue via hedge BUY when held bid is hollow");
+        assert_eq!(hollow_req.token_id, "tok_dn");
+        assert_eq!(hollow_req.side, Side::Buy);
+    }
+
+    #[test]
+    fn hedge_exit_rejects_liquid_loss_reverse_merge_above_liquid_combined_cap() {
+        let mut core = make_dry_core_with_balance(dec!(100), true);
+        let pos_id = seed_open_up_position(&mut core, dec!(20));
+        // Entry = 0.50, liquid held bid = 0.17, opposite ask = 0.82 (< 0.90)
+        // -> combined_cost = 0.50 + 0.82 + fee > 1.30 liquid cap.
+        // Must reject loss-state Taker reverse-hedge and fall back to liquid direct SELL.
+        core.book_snapshot(
+            "tok_up",
+            vec![(dec!(0.17), dec!(100))],
+            vec![(dec!(0.18), dec!(100))],
+            10_000,
+        );
+        core.book_snapshot(
+            "tok_dn",
+            vec![(dec!(0.81), dec!(100))],
+            vec![(dec!(0.82), dec!(100))],
+            10_000,
+        );
+        let stop_job = make_stop_job(&pos_id);
+        assert!(
+            core.try_build_hedge_exit_order(&stop_job, dec!(20), 10_000)
+                .is_none(),
+            "liquid loss-state reverse merge above 1.30 combined cost must fall back to direct SELL"
+        );
+    }
+
+    #[test]
+    fn profit_hedge_maker_arms_at_75_pct_and_covers_taker_entry_fee() {
+        let mut core = make_dry_core_with_balance(dec!(200), true);
+        // Factory backstop take_profit_pct = 100% -> for entry 0.35, base_tp_opp = 0.30.
+        core.config.positions.exit.take_profit_pct = dec!(100);
+        let pos = core.positions.open(
+            OpenParams {
+                strategy: "ask_exhaustion_5m_maker".into(),
+                asset: "BTC".into(),
+                direction: SignalDirection::Up,
+                token_id: "tok_up".into(),
+                condition_id: "cond_btc_5m".into(),
+                entry_price: dec!(0.35),
+                was_maker: false,
+                target_exit_price: None,
+                expires_at_ms: 300_000,
+                account_id: crate::model::default_account_id(),
+                venue: String::new(),
+                partner_token_id: "tok_dn".into(),
+                round_duration_sec: 300,
+                round_slot: 100,
+            },
+            1_000,
+        );
+        core.positions.apply_entry_fill(
+            &pos.id,
+            dec!(20),
+            dec!(0.35),
+            Decimal::ZERO,
+            OrderRole::Taker,
+        );
+
+        // 1. Modest gain below +75% (+57.1%: 0.35 -> 0.55, opp_ask = 0.46):
+        //    stays patiently at base_tp_opp (0.30) without capping normal breathing.
+        core.book_snapshot(
+            "tok_up",
+            vec![(dec!(0.55), dec!(100))],
+            vec![(dec!(0.56), dec!(100))],
+            10_000,
+        );
+        core.book_snapshot(
+            "tok_dn",
+            vec![(dec!(0.44), dec!(100))],
+            vec![(dec!(0.46), dec!(100))],
+            10_000,
+        );
+        core.sync_hedge_exit_makers(10_000);
+        let m1 = core.ome.live_for("tok_dn", Side::Buy);
+        assert_eq!(m1.len(), 1);
+        assert_eq!(m1[0].price, dec!(0.30));
+
+        // 2. Once gain hits >= +75% (+77.1%: 0.35 -> 0.62, opp_ask = 0.39),
+        //    immediately steps 0%-fee Maker BUY to opp_ask - 0.01 = 0.38 while
+        //    momentum pushes into the passive bid (no dead pullback wait).
+        core.book_snapshot(
+            "tok_up",
+            vec![(dec!(0.62), dec!(100))],
+            vec![(dec!(0.63), dec!(100))],
+            13_000,
+        );
+        core.book_snapshot(
+            "tok_dn",
+            vec![(dec!(0.37), dec!(100))],
+            vec![(dec!(0.39), dec!(100))],
+            13_000,
+        );
+        core.sync_hedge_exit_makers(13_000);
+        let m_armed = core.ome.live_for("tok_dn", Side::Buy);
+        assert_eq!(m_armed.len(), 1);
+        assert_eq!(m_armed[0].price, dec!(0.38));
+
+        // 3. Entry-fee guard: when a Taker entry at 0.24 (fee ~0.013/share)
+        //    rallies >= +75% (+79.2% at 0.43) and then pulls back to 0.25 (opp_ask = 0.76),
+        //    max_profit_opp must subtract entry_fee_per_share so the resting
+        //    Maker BUY caps at 0.74 (not 0.75) and never fills at a net loss.
+        let mut core_fee = make_dry_core_with_balance(dec!(200), true);
+        core_fee.config.positions.exit.take_profit_pct = dec!(100);
+        let pos_fee = core_fee.positions.open(
+            OpenParams {
+                strategy: "obi_pressure_5m_maker".into(),
+                asset: "ETH".into(),
+                direction: SignalDirection::Up,
+                token_id: "tok_up".into(),
+                condition_id: "cond_eth_fee".into(),
+                entry_price: dec!(0.24),
+                was_maker: false,
+                target_exit_price: None,
+                expires_at_ms: 300_000,
+                account_id: crate::model::default_account_id(),
+                venue: String::new(),
+                partner_token_id: "tok_dn".into(),
+                round_duration_sec: 300,
+                round_slot: 100,
+            },
+            1_000,
+        );
+        let entry_fee_usd = crate::exit_policy::fee_schedule().fee_per_share(dec!(0.24)) * dec!(20);
+        core_fee.positions.apply_entry_fill(
+            &pos_fee.id,
+            dec!(20),
+            dec!(0.24),
+            entry_fee_usd,
+            OrderRole::Taker,
+        );
+        core_fee.book_snapshot(
+            "tok_up",
+            vec![(dec!(0.43), dec!(100))],
+            vec![(dec!(0.44), dec!(100))],
+            5_000,
+        );
+        let books = &core_fee.books;
+        let peak_books = |tok: &str| {
+            books
+                .get(tok)
+                .map(|b| crate::exit_policy::BookView::from_book(b, b.received_ms))
+        };
+        core_fee.positions.valuate(&peak_books, 5_000);
+        core_fee.book_snapshot(
+            "tok_up",
+            vec![(dec!(0.25), dec!(100))],
+            vec![(dec!(0.26), dec!(100))],
+            10_000,
+        );
+        core_fee.book_snapshot(
+            "tok_dn",
+            vec![(dec!(0.74), dec!(100))],
+            vec![(dec!(0.76), dec!(100))],
+            10_000,
+        );
+        core_fee.sync_hedge_exit_makers(10_000);
+        let m_fee = core_fee.ome.live_for("tok_dn", Side::Buy);
+        assert_eq!(m_fee.len(), 1);
+        let expected_cap = (Decimal::ONE
+            - dec!(0.24)
+            - crate::exit_policy::fee_schedule().fee_per_share(dec!(0.24))
+            - dec!(0.01))
+        .round_dp(2);
+        assert_eq!(m_fee[0].price, expected_cap);
+        assert!(
+            m_fee[0].price < dec!(0.75),
+            "entry-fee guard must cap opposite Maker BUY strictly below gross breakeven 0.75, got {}",
+            m_fee[0].price
+        );
+
+        // 4. Near-settlement surge (0.35 -> 0.86 >= 0.85, opp_ask = 0.15):
+        //    steps passively to opp_ask - 0.01 = 0.14 to lock right-tail gain at 0% fee,
+        //    and auto-merges into $1.00 collateral once filled.
+        let mut core_hi = make_dry_core_with_balance(dec!(200), true);
+        core_hi.config.positions.exit.take_profit_pct = dec!(100);
+        let pos_hi = core_hi.positions.open(
+            OpenParams {
+                strategy: "obi_pressure_5m_maker".into(),
+                asset: "SOL".into(),
+                direction: SignalDirection::Up,
+                token_id: "tok_up".into(),
+                condition_id: "cond_sol_5m".into(),
+                entry_price: dec!(0.35),
+                was_maker: false,
+                target_exit_price: None,
+                expires_at_ms: 300_000,
+                account_id: crate::model::default_account_id(),
+                venue: String::new(),
+                partner_token_id: "tok_dn".into(),
+                round_duration_sec: 300,
+                round_slot: 100,
+            },
+            1_000,
+        );
+        core_hi.positions.apply_entry_fill(
+            &pos_hi.id,
+            dec!(20),
+            dec!(0.35),
+            Decimal::ZERO,
+            OrderRole::Taker,
+        );
+        core_hi.book_snapshot(
+            "tok_up",
+            vec![(dec!(0.86), dec!(100))],
+            vec![(dec!(0.87), dec!(100))],
+            10_000,
+        );
+        core_hi.book_snapshot(
+            "tok_dn",
+            vec![(dec!(0.13), dec!(100))],
+            vec![(dec!(0.15), dec!(100))],
+            10_000,
+        );
+        core_hi.sync_hedge_exit_makers(10_000);
+        let m2 = core_hi.ome.live_for("tok_dn", Side::Buy);
+        assert_eq!(m2.len(), 1);
+        assert_eq!(m2[0].price, dec!(0.14));
+
+        core_hi.book_snapshot(
+            "tok_up",
+            vec![(dec!(0.89), dec!(100))],
+            vec![(dec!(0.90), dec!(100))],
+            13_000,
+        );
+        core_hi.book_snapshot(
+            "tok_dn",
+            vec![(dec!(0.10), dec!(100))],
+            vec![(dec!(0.12), dec!(100))],
+            13_000,
+        );
+        core_hi.auto_merge_hedge_exit_pairs(13_000);
+        assert!(
+            core_hi.positions.open_positions().is_empty(),
+            "filled 0%-fee near-settlement profit-hedge maker must auto-merge into $1.00 collateral"
+        );
+        assert_eq!(core_hi.positions.closed_positions().len(), 2);
+        assert!(
+            core_hi
+                .positions
+                .closed_positions()
+                .iter()
+                .all(|t| t.exit_reason == ExitReason::Merge)
+        );
+    }
+
+    #[test]
+    fn submit_strategy_exits_now_auto_merges_and_never_tears_paired_hedge_exit() {
+        let mut core = make_dry_core_with_balance(dec!(100), true);
+        let _pos_id = seed_open_up_position(&mut core, dec!(20));
+        // Flash-dump book where synthetic hedge-exit BUY wins over direct SELL.
+        core.book_snapshot(
+            "tok_up",
+            vec![(dec!(0.10), dec!(50))],
+            vec![(dec!(0.22), dec!(50))],
+            10_000,
+        );
+        core.book_snapshot(
+            "tok_dn",
+            vec![(dec!(0.76), dec!(50))],
+            vec![(dec!(0.78), dec!(50))],
+            10_000,
+        );
+        let intent = crate::strategies::StrategyExitIntent {
+            token_id: "tok_up".into(),
+            reason: "thesis_death_exit".into(),
+            use_maker: false,
+            exit_price: None,
+            account_id: "default".into(),
+        };
+        // First tick: hedge-exit BUY fills on tok_dn AND auto-merges immediately in the same call.
+        core.submit_strategy_exits_now(vec![intent.clone()], 10_000);
+        assert!(
+            core.positions.open_positions().is_empty(),
+            "submit_strategy_exits_now must auto-merge the paired hedge-exit immediately"
+        );
+        assert_eq!(core.positions.closed_positions().len(), 2);
+        assert!(
+            core.positions
+                .closed_positions()
+                .iter()
+                .all(|t| t.exit_reason == ExitReason::Merge),
+            "both legs must close via Merge, never ThesisDeathExit direct SELL"
+        );
+
+        // Second tick 25ms later with duplicate thesis_death_exit intent: no-op, zero SELLs.
+        core.submit_strategy_exits_now(vec![intent], 10_025);
+        assert!(
+            core.ome.all().into_iter().all(|o| o.side != Side::Sell),
+            "duplicate 25ms thesis_death_exit must never emit a direct SELL"
+        );
+    }
+
+    #[test]
+    fn submit_exit_jobs_skips_direct_sell_on_already_paired_hedge_exit_position() {
+        let mut core = make_dry_core_with_balance(dec!(100), true);
+        let pos_id = seed_open_up_position(&mut core, dec!(20));
+        // Manually open the paired opposite leg (simulating a hedge-exit fill before merge).
+        let opp = core.positions.open(
+            OpenParams {
+                strategy: "trend_follow".into(),
+                asset: "BTC".into(),
+                direction: SignalDirection::Down,
+                token_id: "tok_dn".into(),
+                condition_id: "cond_btc_5m".into(),
+                entry_price: dec!(0.78),
+                was_maker: false,
+                target_exit_price: None,
+                expires_at_ms: 300_000,
+                account_id: crate::model::default_account_id(),
+                venue: String::new(),
+                partner_token_id: "tok_up".into(),
+                round_duration_sec: 300,
+                round_slot: 100,
+            },
+            10_000,
+        );
+        core.positions.apply_entry_fill(
+            &opp.id,
+            dec!(20),
+            dec!(0.78),
+            Decimal::ZERO,
+            OrderRole::Taker,
+        );
+        core.book_snapshot(
+            "tok_up",
+            vec![(dec!(0.20), dec!(50))],
+            vec![(dec!(0.22), dec!(50))],
+            10_025,
+        );
+        core.book_snapshot(
+            "tok_dn",
+            vec![(dec!(0.78), dec!(50))],
+            vec![(dec!(0.80), dec!(50))],
+            10_025,
+        );
+        // Defense-in-depth: even if submit_exit_jobs is called directly before auto-merge,
+        // it must skip direct SELL instead of falling through when try_build_hedge_exit_order returns None.
+        let mut job = make_stop_job(&pos_id);
+        job.reason = ExitReason::ThesisDeathExit;
+        core.submit_exit_jobs(vec![job], 10_025);
+        assert!(
+            core.ome.all().into_iter().all(|o| o.side != Side::Sell),
+            "already-paired hedge-exit position must never fall through to direct SELL"
+        );
+        assert_eq!(
+            core.positions.open_positions().len(),
+            2,
+            "both paired legs must remain intact for auto-merge"
+        );
+    }
+
+    #[test]
+    fn profit_hedge_maker_arms_on_pullback_from_35_pct_peak() {
+        let mut core = make_dry_core_with_balance(dec!(200), true);
+        core.config.positions.exit.take_profit_pct = dec!(100);
+        let pos = core.positions.open(
+            OpenParams {
+                strategy: "ask_exhaustion_5m_maker".into(),
+                asset: "BTC".into(),
+                direction: SignalDirection::Up,
+                token_id: "tok_up".into(),
+                condition_id: "cond_btc_pb".into(),
+                entry_price: dec!(0.35),
+                was_maker: false,
+                target_exit_price: None,
+                expires_at_ms: 300_000,
+                account_id: crate::model::default_account_id(),
+                venue: String::new(),
+                partner_token_id: "tok_dn".into(),
+                round_duration_sec: 300,
+                round_slot: 100,
+            },
+            1_000,
+        );
+        core.positions.apply_entry_fill(
+            &pos.id,
+            dec!(20),
+            dec!(0.35),
+            Decimal::ZERO,
+            OrderRole::Taker,
+        );
+
+        // 1. Uninterrupted rally to +60% (0.35 -> 0.56): zero pullback, stays at base_tp_opp (0.30).
+        core.book_snapshot(
+            "tok_up",
+            vec![(dec!(0.56), dec!(100))],
+            vec![(dec!(0.57), dec!(100))],
+            5_000,
+        );
+        core.book_snapshot(
+            "tok_dn",
+            vec![(dec!(0.43), dec!(100))],
+            vec![(dec!(0.45), dec!(100))],
+            5_000,
+        );
+        {
+            let books = &core.books;
+            let view = |tok: &str| {
+                books
+                    .get(tok)
+                    .map(|b| crate::exit_policy::BookView::from_book(b, b.received_ms))
+            };
+            core.positions.valuate(&view, 5_000);
+        }
+        core.sync_hedge_exit_makers(5_000);
+        let m1 = core.ome.live_for("tok_dn", Side::Buy);
+        assert_eq!(m1.len(), 1);
+        assert_eq!(m1[0].price, dec!(0.30));
+
+        // 2. Pulls back >= 10pp from +60% peak to +48.6% (0.52, opp_ask = 0.49):
+        //    pullback-stepped 0%-fee profit-hedge Maker immediately steps to opp_ask - 0.01 = 0.48.
+        core.book_snapshot(
+            "tok_up",
+            vec![(dec!(0.52), dec!(100))],
+            vec![(dec!(0.53), dec!(100))],
+            10_000,
+        );
+        core.book_snapshot(
+            "tok_dn",
+            vec![(dec!(0.47), dec!(100))],
+            vec![(dec!(0.49), dec!(100))],
+            10_000,
+        );
+        core.sync_hedge_exit_makers(10_000);
+        let m_pb = core.ome.live_for("tok_dn", Side::Buy);
+        assert_eq!(m_pb.len(), 1);
+        assert_eq!(m_pb[0].price, dec!(0.48));
+    }
+
+    #[test]
+    fn reversion_fade_uses_wider_profit_hedge_maker_comfort_zone() {
+        let mut core = make_dry_core_with_balance(dec!(200), true);
+        core.config.positions.exit.take_profit_pct = dec!(100);
+        let pos = core.positions.open(
+            OpenParams {
+                strategy: "reversion_fade_5m_maker".into(),
+                asset: "BTC".into(),
+                direction: SignalDirection::Up,
+                token_id: "tok_up".into(),
+                condition_id: "cond_rev_cz".into(),
+                entry_price: dec!(0.35),
+                was_maker: true,
+                target_exit_price: None,
+                expires_at_ms: 300_000,
+                account_id: crate::model::default_account_id(),
+                venue: String::new(),
+                partner_token_id: "tok_dn".into(),
+                round_duration_sec: 300,
+                round_slot: 100,
+            },
+            1_000,
+        );
+        core.positions.apply_entry_fill(
+            &pos.id,
+            dec!(20),
+            dec!(0.35),
+            Decimal::ZERO,
+            OrderRole::Maker,
+        );
+
+        // +77.1% (0.35 -> 0.62) would arm default +75% strategies, but reversion_fade
+        // has a wider (120%, 65%, 15pp) comfort zone so it stays patiently at base_tp_opp (0.30).
+        core.book_snapshot(
+            "tok_up",
+            vec![(dec!(0.62), dec!(100))],
+            vec![(dec!(0.63), dec!(100))],
+            5_000,
+        );
+        core.book_snapshot(
+            "tok_dn",
+            vec![(dec!(0.37), dec!(100))],
+            vec![(dec!(0.39), dec!(100))],
+            5_000,
+        );
+        {
+            let books = &core.books;
+            let view = |tok: &str| {
+                books
+                    .get(tok)
+                    .map(|b| crate::exit_policy::BookView::from_book(b, b.received_ms))
+            };
+            core.positions.valuate(&view, 5_000);
+        }
+        core.sync_hedge_exit_makers(5_000);
+        let m_hold = core.ome.live_for("tok_dn", Side::Buy);
+        assert_eq!(m_hold.len(), 1);
+        assert_eq!(m_hold[0].price, dec!(0.30));
+
+        // Pullback of >= 15pp from +77.1% peak (>= 65% pullback arm) to +57.1% (0.55,
+        // opp_ask = 0.46) arms reversion_fade's pullback lock at opp_ask - 0.01 = 0.45.
+        core.book_snapshot(
+            "tok_up",
+            vec![(dec!(0.55), dec!(100))],
+            vec![(dec!(0.56), dec!(100))],
+            10_000,
+        );
+        core.book_snapshot(
+            "tok_dn",
+            vec![(dec!(0.44), dec!(100))],
+            vec![(dec!(0.46), dec!(100))],
+            10_000,
+        );
+        core.sync_hedge_exit_makers(10_000);
+        let m_pb = core.ome.live_for("tok_dn", Side::Buy);
+        assert_eq!(m_pb.len(), 1);
+        assert_eq!(m_pb[0].price, dec!(0.45));
+    }
+
+    #[test]
+    fn auto_merge_hedge_exit_pairs_scopes_merge_by_account_and_ignores_disabled_or_partial_siblings()
+     {
+        let acct_a = AccountId::from("default");
+        let acct_b = AccountId::from("acct_b");
+        let make_account = |id: &str| crate::account::Account {
+            id: AccountId::from(id),
+            name: id.into(),
+            market_type: blitzkrieg_market_api::MarketType::Prediction,
+            status: crate::account::AccountStatus::Active,
+            credential_keys: crate::account::CredentialKeys::default(),
+            venue: "polymarket".into(),
+            trading_enabled: true,
+            strategies: Vec::new(),
+            rounds: Vec::new(),
+            opening_equity: None,
+            updated_at_ms: 0,
+        };
+        let book = crate::account::AccountLedgers::new(
+            vec![make_account("default"), make_account("acct_b")],
+            acct_a.clone(),
+        );
+        let mut cfg = CoreConfig {
+            dry_seed_balance: dec!(500),
+            trade_log_path: None,
+            order_log_path: None,
+            position_log_path: None,
+            ..Default::default()
+        };
+        // Account A ("default") disables hedge-exit auto-merge; Account B enables it.
+        cfg.positions.exit.hedge_exit_enabled = false;
+        let mut cfg_b = cfg.positions.exit.clone();
+        cfg_b.hedge_exit_enabled = true;
+        let mut core = Core::with_account_book(cfg, book);
+        core.config
+            .positions
+            .account_exit
+            .insert(acct_b.as_str().to_string(), cfg_b);
+
+        let open_leg = |core: &mut Core,
+                        account_id: &AccountId,
+                        condition_id: &str,
+                        token_id: &str,
+                        partner_id: &str,
+                        direction: SignalDirection,
+                        price: Decimal,
+                        ts: i64| {
+            let pos = core.positions.open(
+                OpenParams {
+                    strategy: "trend_follow".into(),
+                    asset: "BTC".into(),
+                    direction,
+                    token_id: token_id.into(),
+                    condition_id: condition_id.into(),
+                    entry_price: price,
+                    was_maker: true,
+                    target_exit_price: None,
+                    expires_at_ms: 300_000,
+                    account_id: account_id.clone(),
+                    venue: "polymarket".into(),
+                    partner_token_id: partner_id.into(),
+                    round_duration_sec: 300,
+                    round_slot: 100,
+                },
+                ts,
+            );
+            core.positions.apply_entry_fill(
+                &pos.id,
+                dec!(10),
+                price,
+                Decimal::ZERO,
+                OrderRole::Maker,
+            );
+        };
+
+        // Case 1: Account A (disabled) inserts UP+DOWN on cond_shared first,
+        // then Account B (enabled) inserts UP+DOWN on cond_shared.
+        open_leg(
+            &mut core,
+            &acct_a,
+            "cond_shared",
+            "tok_up_1",
+            "tok_dn_1",
+            SignalDirection::Up,
+            dec!(0.48),
+            1_000,
+        );
+        open_leg(
+            &mut core,
+            &acct_a,
+            "cond_shared",
+            "tok_dn_1",
+            "tok_up_1",
+            SignalDirection::Down,
+            dec!(0.48),
+            1_001,
+        );
+        open_leg(
+            &mut core,
+            &acct_b,
+            "cond_shared",
+            "tok_up_1",
+            "tok_dn_1",
+            SignalDirection::Up,
+            dec!(0.47),
+            1_002,
+        );
+        open_leg(
+            &mut core,
+            &acct_b,
+            "cond_shared",
+            "tok_dn_1",
+            "tok_up_1",
+            SignalDirection::Down,
+            dec!(0.47),
+            1_003,
+        );
+
+        // Case 2: Account A inserts ONLY UP on cond_partial first,
+        // then Account B inserts UP+DOWN on cond_partial.
+        open_leg(
+            &mut core,
+            &acct_a,
+            "cond_partial",
+            "tok_up_2",
+            "tok_dn_2",
+            SignalDirection::Up,
+            dec!(0.50),
+            1_004,
+        );
+        open_leg(
+            &mut core,
+            &acct_b,
+            "cond_partial",
+            "tok_up_2",
+            "tok_dn_2",
+            SignalDirection::Up,
+            dec!(0.45),
+            1_005,
+        );
+        open_leg(
+            &mut core,
+            &acct_b,
+            "cond_partial",
+            "tok_dn_2",
+            "tok_up_2",
+            SignalDirection::Down,
+            dec!(0.45),
+            1_006,
+        );
+
+        core.auto_merge_hedge_exit_pairs(10_000);
+
+        // Account B merged all 4 of its legs across both conditions; Account A's 3 legs stay open.
+        assert_eq!(core.positions.open_positions().len(), 3);
+        assert!(
+            core.positions
+                .open_positions()
+                .iter()
+                .all(|p| p.account_id == acct_a),
+            "only disabled account A's legs should remain open"
+        );
+        assert_eq!(core.positions.closed_positions().len(), 4);
+        assert!(
+            core.positions
+                .closed_positions()
+                .iter()
+                .all(|c| c.account_id == acct_b && c.exit_reason == ExitReason::Merge),
+            "only enabled account B's pairs should close via Merge"
+        );
+    }
+
+    #[test]
+    fn auto_exits_disabled_skips_hedge_exit_makers_and_auto_merge_on_tick() {
+        let mut cfg = CoreConfig {
+            dry_seed_balance: dec!(200),
+            auto_exits_enabled: false,
+            trade_log_path: None,
+            order_log_path: None,
+            position_log_path: None,
+            ..Default::default()
+        };
+        cfg.positions.exit.hedge_exit_enabled = true;
+        cfg.positions.exit.take_profit_pct = dec!(50);
+        let mut core = Core::new(cfg);
+
+        // Seed a profitable single UP position that would trigger sync_hedge_exit_makers when auto_exits_enabled=true.
+        let _up_id = seed_open_up_position(&mut core, dec!(20));
+        core.book_snapshot(
+            "tok_up",
+            vec![(dec!(0.65), dec!(50))],
+            vec![(dec!(0.66), dec!(50))],
+            10_000,
+        );
+        core.book_snapshot(
+            "tok_dn",
+            vec![(dec!(0.34), dec!(50))],
+            vec![(dec!(0.36), dec!(50))],
+            10_000,
+        );
+
+        core.tick(10_000).expect("tick succeeds");
+        assert!(
+            core.ome.all().is_empty(),
+            "auto_exits_enabled=false must not place automatic exit-hedge-maker orders on tick"
+        );
+
+        // Now add the paired DOWN leg on the same condition; tick must NOT auto-merge while auto_exits_enabled=false.
+        let dn = core.positions.open(
+            OpenParams {
+                strategy: "trend_follow".into(),
+                asset: "BTC".into(),
+                direction: SignalDirection::Down,
+                token_id: "tok_dn".into(),
+                condition_id: "cond_btc_5m".into(),
+                entry_price: dec!(0.36),
+                was_maker: true,
+                target_exit_price: None,
+                expires_at_ms: 300_000,
+                account_id: crate::model::default_account_id(),
+                venue: String::new(),
+                partner_token_id: "tok_up".into(),
+                round_duration_sec: 300,
+                round_slot: 100,
+            },
+            10_500,
+        );
+        core.positions.apply_entry_fill(
+            &dn.id,
+            dec!(20),
+            dec!(0.36),
+            Decimal::ZERO,
+            OrderRole::Maker,
+        );
+
+        core.tick(11_000).expect("tick succeeds");
+        assert_eq!(
+            core.positions.open_positions().len(),
+            2,
+            "auto_exits_enabled=false must not auto-merge hedge-exit pairs on tick"
+        );
+        assert!(core.positions.closed_positions().is_empty());
+        assert!(core.ome.all().is_empty());
+    }
+
+    #[test]
+    fn hedge_exit_rejects_taker_when_opp_book_impact_exceeds_cap() {
+        let mut core = make_dry_core_with_balance(dec!(100), true);
+        let pos_id = seed_open_up_position(&mut core, dec!(20));
+        // Held UP bid collapsed to 0.10.
+        core.book_snapshot(
+            "tok_up",
+            vec![(dec!(0.10), dec!(50))],
+            vec![(dec!(0.22), dec!(50))],
+            10_000,
+        );
+        // Opposite DOWN ask has thin top 2 shares at 0.72 and 50 shares at 0.82:
+        // VWAP for 20 shares = (2*0.72 + 18*0.82)/20 = 0.81 -> impact 0.09 > 0.05 cap.
+        core.book_snapshot(
+            "tok_dn",
+            vec![(dec!(0.70), dec!(50))],
+            vec![(dec!(0.72), dec!(2)), (dec!(0.82), dec!(50))],
+            10_000,
+        );
+        let job = make_stop_job(&pos_id);
+        assert!(
+            core.try_build_hedge_exit_order(&job, dec!(20), 10_000)
+                .is_none(),
+            "Taker hedge-exit must reject when opposite-leg sweep impact exceeds 5c cap"
+        );
+    }
+
+    #[test]
+    fn hedge_exit_rejects_taker_when_combined_cost_exceeds_cap_and_posts_maker_escape_on_hollow_bid()
+     {
+        let mut core = make_dry_core_with_balance(dec!(100), true);
+        let pos_id = seed_open_up_position(&mut core, dec!(20));
+        // Held UP bid book is hollow (only 2 shares < 20 needed).
+        core.book_snapshot(
+            "tok_up",
+            vec![(dec!(0.08), dec!(2))],
+            vec![(dec!(0.15), dec!(50))],
+            10_000,
+        );
+        // Opposite DOWN ask is 0.92 -> combined cost 0.50 + 0.92 + fee > 1.38 cap.
+        core.book_snapshot(
+            "tok_dn",
+            vec![(dec!(0.90), dec!(50))],
+            vec![(dec!(0.92), dec!(50))],
+            10_000,
+        );
+        let job = make_stop_job(&pos_id);
+        assert!(
+            core.try_build_hedge_exit_order(&job, dec!(20), 10_000)
+                .is_none(),
+            "Taker hedge-exit must reject when combined cost exceeds 1.38 cap on hollow bid"
+        );
+        // submit_exit_jobs must fall back to 0%-fee post-only Maker escape on tok_dn
+        // capped at min(0.92 - 0.01, 1.38 - 0.50 - 0.01) = 0.87.
+        core.submit_exit_jobs(vec![job], 10_000);
+        let escapes: Vec<_> = core
+            .ome
+            .live_for("tok_dn", Side::Buy)
+            .into_iter()
+            .filter(|o| o.internal_key.starts_with("exit-hedge-escape:"))
+            .collect();
+        assert_eq!(
+            escapes.len(),
+            1,
+            "should post 1 Maker escape order on tok_dn"
+        );
+        assert_eq!(escapes[0].mode, FillPolicy::Maker);
+        assert_eq!(escapes[0].price, dec!(0.87));
+        assert_eq!(escapes[0].size, dec!(20));
+        assert!(
+            core.ome.live_for("tok_up", Side::Sell).is_empty(),
+            "must not dump direct SELL into hollow bid once Maker escape is posted"
+        );
+    }
+
+    #[test]
+    fn hedge_exit_maker_escape_cleans_up_when_position_closes_or_pairs() {
+        let mut core = make_dry_core_with_balance(dec!(100), true);
+        let pos_id = seed_open_up_position(&mut core, dec!(20));
+        core.book_snapshot(
+            "tok_up",
+            vec![(dec!(0.08), dec!(2))],
+            vec![(dec!(0.15), dec!(50))],
+            10_000,
+        );
+        core.book_snapshot(
+            "tok_dn",
+            vec![(dec!(0.90), dec!(50))],
+            vec![(dec!(0.92), dec!(50))],
+            10_000,
+        );
+        core.submit_exit_jobs(vec![make_stop_job(&pos_id)], 10_000);
+        assert_eq!(core.ome.live_for("tok_dn", Side::Buy).len(), 1);
+
+        // While position is still open & underwater, sync_hedge_exit_makers must KEEP the escape order.
+        core.sync_hedge_exit_makers(11_000);
+        assert_eq!(
+            core.ome.live_for("tok_dn", Side::Buy).len(),
+            1,
+            "underwater Maker escape must remain resting while held position is still open"
+        );
+
+        // Once paired with an opposite leg, sync_hedge_exit_makers must cancel the escape order.
+        let opp = core.positions.open(
+            OpenParams {
+                strategy: "trend_follow".into(),
+                asset: "BTC".into(),
+                direction: SignalDirection::Down,
+                token_id: "tok_dn".into(),
+                condition_id: "cond_btc_5m".into(),
+                entry_price: dec!(0.87),
+                was_maker: true,
+                target_exit_price: None,
+                expires_at_ms: 300_000,
+                account_id: crate::model::default_account_id(),
+                venue: String::new(),
+                partner_token_id: "tok_up".into(),
+                round_duration_sec: 300,
+                round_slot: 100,
+            },
+            12_000,
+        );
+        core.positions.apply_entry_fill(
+            &opp.id,
+            dec!(20),
+            dec!(0.87),
+            Decimal::ZERO,
+            OrderRole::Maker,
+        );
+        core.sync_hedge_exit_makers(12_500);
+        assert!(
+            core.ome.live_for("tok_dn", Side::Buy).is_empty(),
+            "Maker escape must cancel immediately once position becomes paired"
         );
     }
 }

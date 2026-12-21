@@ -32,6 +32,10 @@ pub mod method {
     pub const RISK_SET_EXIT: &str = "risk.setExit";
     pub const RISK_TRADING_WINDOWS_GET: &str = "risk.tradingWindows.get";
     pub const RISK_TRADING_WINDOWS_SET: &str = "risk.tradingWindows.set";
+    /// Unified Soul Baseline version, cold-start status, and deterministic risk-parameter fingerprint.
+    pub const RISK_SOUL_STATUS: &str = "risk.soulStatus";
+    /// Structured, timestamped order-rejection audit log shared by WebUI and TUI.
+    pub const RISK_REJECTIONS: &str = "risk.rejections";
     /// 轮次时间周期的运行时读数（UI 设置卡）：当前生效秒数、来源
     /// （`cli_or_env` / `default`，由启动解析裁定）、可切换的白名单档位与
     /// 「下次会话生效」的回执
@@ -76,6 +80,8 @@ pub mod method {
     /// up waiting" stay readable apart.
     pub const ORDER_FORCE_CLOSE: &str = "orders.force_close";
     pub const ORDER_LIST: &str = "orders.list";
+    /// Unified order-flow observability snapshot (L2 queue, fill probability, Maker/Taker split, amends).
+    pub const ORDER_FLOW_SNAPSHOT: &str = "orders.flowSnapshot";
     pub const LEDGER_BALANCE: &str = "ledger.balance";
     /// List open positions (enriched with current price / unrealised PnL).
     pub const POSITIONS_LIST: &str = "positions.list";
@@ -173,6 +179,10 @@ pub mod method {
     pub const STRATEGY_AUTO_ROUTE_STATUS: &str = "strategy.auto_route.status";
     /// Toggle Regime-based automatic strategy routing (`{ enabled: bool }`).
     pub const STRATEGY_AUTO_ROUTE_SET: &str = "strategy.auto_route.set";
+    /// Read Strategy Graveyard blacklist status, archived entries, and degradation timers.
+    pub const STRATEGY_GRAVEYARD_STATUS: &str = "strategy.graveyard.status";
+    /// Manage Strategy Graveyard blacklist (`enabled`, `add`, `remove`, `clear`).
+    pub const STRATEGY_GRAVEYARD_SET: &str = "strategy.graveyard.set";
     /// Issue #481 (G4): the confirmed cross-venue mappings as a read-only
     /// snapshot — per event: status, the venues holding a leg, and the
     /// discrepancy marks. The panel's 配对视图 data source.

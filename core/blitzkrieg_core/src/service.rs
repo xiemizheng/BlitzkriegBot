@@ -258,6 +258,9 @@ pub struct Core {
     >,
     /// Extension registry (plugin lifecycle).
     extensions: crate::extension::ExtensionRegistry,
+    /// Extension names restored from SQLite `account_settings` to be re-enabled
+    /// asynchronously during IPC session startup.
+    persisted_enabled_extensions: Vec<String>,
     /// Shadow Evolution (opt-in; disabled by default).
     shadow_evolution: ShadowEvolution,
     /// Closed-trade log — the durable SQL carrier (schema v4), when a store is
@@ -456,11 +459,14 @@ pub struct Core {
     /// surfaced to the panel as `engine.stats.lastError`. Session-scoped: a
     /// restart starts with no error, and nothing clears it but a new one.
     last_error: Option<LastError>,
+    pub(crate) order_amend_log: crate::orderflow_obs::OrderAmendLog,
+    pub(crate) rejection_log: crate::risk::rejection_log::RejectionLog,
     /// Consecutive `StoreApi::save_positions` failures (fail-visible alert at >= 2).
     pub(super) persist_positions_failures: Arc<std::sync::atomic::AtomicU32>,
-    /// Newest external (unknown-order) fill timestamp already folded into the
-    /// position book; persisted next to the position log.
-    recon_watermark_ms: i64,
+    /// Per-`(venue, account)` external-fill deduplication state persisted next
+    /// to the position log so cross-venue, multi-account, same-millisecond, and
+    /// late out-of-order external fills never block each other.
+    recon_dedup: crate::position_db::ReconDedupState,
     /// Whether this core's boot REPLAYED durable cash journals (at least one
     /// `data/ledger/<account>.journal.<live|dry>.jsonl` existed on disk, issue
     /// #941). The server's

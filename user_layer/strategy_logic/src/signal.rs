@@ -48,9 +48,19 @@ impl PriceBuffer {
         self.prices.first().copied()
     }
 
+    /// Most recent price at or before `ts_ms`, if any.
+    pub fn latest_at_or_before(&self, ts_ms: i64) -> Option<Decimal> {
+        self.prices
+            .iter()
+            .find(|(t, _)| *t <= ts_ms)
+            .map(|(_, p)| *p)
+    }
+
     fn in_window(&self, window_sec: i64, now_ms: i64) -> impl Iterator<Item = &(i64, Decimal)> {
         let cutoff = now_ms - window_sec * 1000;
-        self.prices.iter().filter(move |(t, _)| *t >= cutoff)
+        self.prices
+            .iter()
+            .filter(move |(t, _)| *t >= cutoff && *t <= now_ms)
     }
 
     /// Percentage move over the window (newest vs oldest in window).

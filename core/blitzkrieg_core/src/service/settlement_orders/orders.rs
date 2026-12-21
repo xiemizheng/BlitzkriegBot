@@ -396,15 +396,22 @@ impl Core {
                     );
                     return Ok(());
                 }
-                let cap = if o.side == Side::Buy {
-                    Decimal::new(99, 2)
-                } else {
-                    Decimal::new(1, 2)
-                };
-                if let Some((_, worst)) =
+                let close_leg = is_close_intent(&o.internal_key);
+                let cap = would_cross_escalation_cap(o.side, o.price, close_leg);
+                let walked = if close_leg {
                     self.marketable_walk(o.side, &o.token_id, remaining, cap, now_ms)
-                {
-                    let close_leg = is_close_intent(&o.internal_key);
+                        .map(|(vwap, worst)| (vwap, worst, remaining))
+                } else {
+                    self.marketable_walk_up_to(
+                        o.side,
+                        &o.token_id,
+                        remaining,
+                        Decimal::from(5),
+                        cap,
+                        now_ms,
+                    )
+                };
+                if let Some((_, worst, chase_size)) = walked {
                     let escalated_key = if close_leg {
                         format!("exit-escalated:{id}")
                     } else {
@@ -427,7 +434,7 @@ impl Core {
                         side: o.side,
                         mode: FillPolicy::Taker,
                         price: worst,
-                        size: remaining,
+                        size: chase_size,
                         // #963 parity: a maker-first EXIT (`MakerThenTaker`)
                         // that hits `WouldCross` MUST keep close-intent status
                         // (`exit-escalated:{id}`) so kill switch, freeze,
@@ -1403,5 +1410,19 @@ impl Core {
             self.shadow_evolution.record_order_rtt(rtt_ms);
             self.slow_mm.record_measured_rtt_ms(rtt_ms as u64);
         }
+    }
+}
+
+/// Price ceiling/floor for `WouldCross` taker escalation: close intents
+/// (stop-loss / protective exits) retain full `0.99`/`0.01` sweep range so
+/// escape legs never stall, while opening entries cap chase slippage at 2c
+/// past their quoted limit to avoid sweeping thin books up to `0.99`.
+fn would_cross_escalation_cap(side: Side, price: Decimal, close_leg: bool) -> Decimal {
+    let entry_slippage_cap = Decimal::new(2, 2);
+    match (side, close_leg) {
+        (Side::Buy, true) => Decimal::new(99, 2),
+        (Side::Buy, false) => (price + entry_slippage_cap).min(Decimal::new(99, 2)),
+        (Side::Sell, true) => Decimal::new(1, 2),
+        (Side::Sell, false) => (price - entry_slippage_cap).max(Decimal::new(1, 2)),
     }
 }

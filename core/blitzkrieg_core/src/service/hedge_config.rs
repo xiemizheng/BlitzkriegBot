@@ -12,6 +12,9 @@ pub const STANDARD_HEDGE_PROFILES: &[&str] = &[
     "pair_passive_5m_maker",
 ];
 
+/// StoreApi `account_settings` key for persisting HedgeConfig across restarts.
+pub const HEDGE_CONFIG_SETTING: &str = "quant.hedge_config.v1";
+
 /// Whether `strategy` is one of the standalone hedge-cockpit profiles governed
 /// by `HedgeConfig::enabled`. Other `pair_*` / `hedge_*` / `cross_venue_arb`
 /// strategies are not controlled by the cockpit master switch.
@@ -225,7 +228,37 @@ impl Core {
 
     pub fn set_hedge_config(&mut self, cfg: HedgeConfig) -> CoreResult<()> {
         validate_hedge_config(&cfg)?;
-        if let Some(path) = hedge_config_path_from_core_cfg(&self.config) {
+        if let Some(store) = self.store.as_deref() {
+            let json = serde_json::to_string(&cfg).map_err(|e| {
+                CoreError::new(
+                    CoreErrorCode::Internal,
+                    format!("hedge.config.set serialize failed: {e}"),
+                )
+            })?;
+            let default_acct = blitzkrieg_market_api::default_account_id();
+            let scope = crate::store::AccountScope::new(&default_acct);
+            match store.put_setting(scope, HEDGE_CONFIG_SETTING, Some(&json)) {
+                Ok(crate::store::WriteOutcome::Persisted) => {}
+                Ok(crate::store::WriteOutcome::MemoryOnly { reason }) => {
+                    return Err(CoreError::new(
+                        CoreErrorCode::Internal,
+                        format!("hedge.config.set: store refused durable write ({reason:?})"),
+                    ));
+                }
+                Err(e) => {
+                    return Err(CoreError::new(
+                        CoreErrorCode::Internal,
+                        format!("hedge.config.set: SQLite write failed ({})", e.message),
+                    ));
+                }
+            }
+        } else if self.account_risk_db.is_some() {
+            return Err(CoreError::new(
+                CoreErrorCode::Internal,
+                "hedge.config.set: StoreApi is not attached while account_risk_db is open"
+                    .to_string(),
+            ));
+        } else if let Some(path) = hedge_config_path_from_core_cfg(&self.config) {
             save_hedge_config(&path, &cfg)?;
         }
         self.hedge_regime_guard
@@ -354,7 +387,7 @@ mod tests {
     #[test]
     fn unified_pair_mid_package_respects_assets_tunable() {
         let pkg_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../user_layer/strategies_lua/pair_mid_5m_maker");
+            .join("tests/fixtures/strategies_lua/pair_mid_5m_maker");
         let loaded = load_lua_package(&pkg_dir).expect("pair_mid_5m_maker must load");
         let mut tunables = loaded.tunables;
         tunables.insert("assets".to_string(), "BTC".to_string());

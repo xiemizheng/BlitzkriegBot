@@ -84,7 +84,7 @@ fn official_is_never_cheaper_than_legacy_conservative_default_direction() {
 #[test]
 fn holder_view_flattens_the_stop_at_the_wide_width() {
     let cfg = ExitConfig::default();
-    // Factory default: holder percentage stop is 60% (guarded by 3 conditional filters);
+    // Factory default: holder percentage stop is 60% (calibrated via 45.77h A/B);
     // non-holder base remains 12% alongside floor_stop_price = 0.15.
     assert_eq!(cfg.holder_stop_pct, HOLDS_STOP_PCT);
     assert_eq!(cfg.holder_stop_pct, dec!(60));
@@ -1011,7 +1011,7 @@ fn exit_readout_carries_the_maker_first_gate() {
     assert_eq!(
         e.get("holderStopPct"),
         Some(&serde_json::json!(60.0)),
-        "holderStopPct defaults to 60% guarded stop"
+        "holderStopPct defaults to 60% stop"
     );
     assert_eq!(
         e.get("floorStopPrice"),
@@ -1047,6 +1047,10 @@ fn factory_default_exit_toggles_are_enabled() {
     assert!(cfg.trailing_enabled);
     assert!(cfg.strategy_exit_maker_first);
     assert_eq!(cfg.holder_stop_pct, dec!(60));
+    assert_eq!(cfg.exit_grace_sec, 15);
+    assert_eq!(cfg.stop_max_spread, dec!(0.05));
+    assert!(cfg.stop_require_spot_flip);
+    assert!(cfg.hedge_exit_enabled);
     assert_eq!(cfg.floor_stop_price, dec!(0.15));
     assert_eq!(cfg.holder_breakeven_trigger_pct, Decimal::ZERO);
     assert!(!cfg.simple_exit_enabled);
@@ -1158,13 +1162,13 @@ fn simple_mode_respects_exit_grace_sec_against_instant_spread_stop_loss() {
         ..ExitConfig::default()
     };
     assert!(cfg.simple_exit_enabled);
-    assert_eq!(cfg.exit_grace_sec, 3);
+    assert_eq!(cfg.exit_grace_sec, 15);
     let st = ExitState::new(dec!(0.40), 0);
     // Initial bid-ask spread dip right after maker fill: entry 0.40, bid 0.35
     // (-12.5% <= -12% stop), ask 0.40 -> mid 0.375 (-6.25% > -12%), wick 6.67%
     // (< 8% wick guard so only the grace guard holds it).
     let dip = book(0.35, 0.40);
-    for hold_sec in [0, 1, 2] {
+    for hold_sec in [0, 1, 8, 14] {
         assert!(
             decide_exit(ExitTickInput {
                 entry_price: dec!(0.40),
@@ -1186,9 +1190,9 @@ fn simple_mode_respects_exit_grace_sec_against_instant_spread_stop_loss() {
         book: Some(&dip),
         fallback_price: None,
         time_left_sec: 600,
-        hold_sec: 3,
+        hold_sec: 15,
         state: &st,
-        now_ms: 3_000,
+        now_ms: 15_000,
         cfg: &cfg,
     })
     .expect("StopLoss must fire once exit_grace_sec has elapsed");
@@ -1229,16 +1233,18 @@ fn simple_mode_respects_exit_grace_sec_against_instant_spread_stop_loss() {
 
 #[test]
 fn floor_stop_price_cuts_tail_uniformly_and_zero_holder_stop_pct_disables_pct_stop() {
-    // Default holder_view uses 60% guarded stop (floor=0, ceiling=0) and still holds through -40% dip.
+    // Default holder_view uses 60% stop (floor=0, ceiling=0): holds through -47.1% dip, cuts at -81.2%.
     let default_hv = ExitConfig::default().holder_view();
     assert_eq!(default_hv.stop_loss_pct, dec!(60));
     assert_eq!(default_hv.floor_stop_price, Decimal::ZERO);
     let st_hi = ExitState::new(dec!(0.85), 0);
     let b_51 = book(0.51, 0.52);
+    let b_45 = book(0.45, 0.46);
+    let b_16 = book(0.16, 0.17);
     assert!(
         decide_exit(ExitTickInput {
             entry_price: dec!(0.85),
-            book: Some(&b_51),
+            book: Some(&b_45),
             fallback_price: None,
             time_left_sec: 120,
             hold_sec: 20,
@@ -1247,7 +1253,22 @@ fn floor_stop_price_cuts_tail_uniformly_and_zero_holder_stop_pct_disables_pct_st
             cfg: &default_hv,
         })
         .is_none(),
-        "default pure-settlement holder_view must hold through -40% dip"
+        "default 60% holder_view must hold through -47.1% dip"
+    );
+    assert_eq!(
+        decide_exit(ExitTickInput {
+            entry_price: dec!(0.85),
+            book: Some(&b_16),
+            fallback_price: None,
+            time_left_sec: 120,
+            hold_sec: 20,
+            state: &st_hi,
+            now_ms: 20_000,
+            cfg: &default_hv,
+        })
+        .map(|d| d.reason),
+        Some(ExitReason::StopLoss),
+        "default 60% holder_view must cut at -81.2% dip"
     );
 
     // Explicit operator override holder_stop_pct = 40% still cuts $0.85 at $0.51.
@@ -1384,6 +1405,7 @@ fn holder_breakeven_lock_protects_reversals_after_18_pct_gain_with_wick_guard() 
     );
     let hv = ExitConfig {
         holder_breakeven_trigger_pct: dec!(18),
+        trailing_enabled: false,
         ..ExitConfig::default()
     }
     .holder_view();
@@ -1514,33 +1536,49 @@ fn holder_breakeven_lock_protects_reversals_after_18_pct_gain_with_wick_guard() 
 }
 
 #[test]
-fn holder_view_uses_pure_maker_timeout_and_backstop_tp_is_pure_maker() {
-    let hv = ExitConfig::default().holder_view();
+fn holder_view_uses_pure_maker_timeout_and_holds_winners_to_settlement() {
+    let cfg = ExitConfig::default();
+    assert!(
+        cfg.hedge_exit_enabled,
+        "factory default enables hedge_exit_enabled (synthetic hedge stop-loss)"
+    );
+    let hv = cfg.holder_view();
+    assert!(
+        hv.hedge_exit_enabled,
+        "holder_view preserves hedge_exit_enabled from parent ExitConfig"
+    );
     assert_eq!(
         hv.exit_maker_timeout_ms, -1,
-        "holder_view must disable maker->taker escalation so TP stays 0% fee"
+        "holder_view must disable maker->taker escalation"
+    );
+    assert_eq!(
+        hv.take_profit_pct,
+        Decimal::ZERO,
+        "holder_view disables fixed take_profit_pct so cheap convexity winners settle at $1.00"
     );
 
     let b96 = book(0.96, 0.97);
     let b98 = book(0.98, 0.99);
 
-    // Entry 0.48 surging to bid 0.96 (+100%): backstop TP fires as pure Maker
+    // Entry 0.48 surging to bid 0.96 (+100%): holds for 0%-fee $1.00 settlement
+    // instead of clipping upside at fixed +100% TP.
     let st_low = ExitState::new(dec!(0.48), 0);
-    let d = decide_exit(ExitTickInput {
-        entry_price: dec!(0.48),
-        book: Some(&b96),
-        fallback_price: None,
-        time_left_sec: 90,
-        hold_sec: 20,
-        state: &st_low,
-        now_ms: 20_000,
-        cfg: &hv,
-    })
-    .expect("0.48 -> 0.96 (+100%) should fire backstop TakeProfit");
-    assert_eq!(d.reason, ExitReason::TakeProfit);
-    assert!(d.use_maker, "holder backstop TP must be pure Maker");
+    assert!(
+        decide_exit(ExitTickInput {
+            entry_price: dec!(0.48),
+            book: Some(&b96),
+            fallback_price: None,
+            time_left_sec: 90,
+            hold_sec: 20,
+            state: &st_low,
+            now_ms: 20_000,
+            cfg: &hv,
+        })
+        .is_none(),
+        "0.48 -> 0.96 should hold for 0%-fee $1.00 settlement under Plan 1 holder_view"
+    );
 
-    // Higher entry (0.60 -> 0.98 = +63%) holds for 0%-fee $1.00 settlement
+    // Higher entry (0.60 -> 0.98 = +63%) also holds for 0%-fee $1.00 settlement
     let st_mid = ExitState::new(dec!(0.60), 0);
     assert!(
         decide_exit(ExitTickInput {
@@ -1559,19 +1597,145 @@ fn holder_view_uses_pure_maker_timeout_and_backstop_tp_is_pure_maker() {
 }
 
 #[test]
+fn holder_view_honors_trailing_stop_with_wick_guard_and_grace() {
+    let hv = ExitConfig::default().holder_view();
+    assert!(
+        hv.trailing_enabled,
+        "holder_view must inherit trailing_enabled from factory default"
+    );
+    assert_eq!(
+        hv.trailing_min_high_pct, HOLDER_TRAILING_MIN_HIGH_PCT,
+        "holder_view must calibrate trailing activation for cheap convexity contracts"
+    );
+    assert_eq!(
+        hv.min_trail_pct, HOLDER_MIN_TRAIL_PCT,
+        "holder_view must calibrate trailing drawdown for cheap convexity contracts"
+    );
+
+    // Modest +40% rally with a 10% pullback (normal 2-3c noise on a 0.35 contract)
+    // must NOT arm or trigger holder trailing stop.
+    let mut st_noise = ExitState::new(dec!(0.35), 0);
+    st_noise.high_pnl_pct = dec!(40);
+    st_noise.high_water_mark = dec!(0.49);
+    let noise_pb = book(0.45, 0.46);
+    assert!(
+        decide_exit(ExitTickInput {
+            entry_price: dec!(0.35),
+            book: Some(&noise_pb),
+            fallback_price: None,
+            time_left_sec: 120,
+            hold_sec: 20,
+            state: &st_noise,
+            now_ms: 20_000,
+            cfg: &hv,
+        })
+        .is_none(),
+        "holder trailing stop must not chop out +40% winners on minor 2-3c noise"
+    );
+
+    // Entry 0.35 rallied to 0.63 (+80% >= 80% floor), then pulled back to 0.54
+    // (+54.3%, drop 25.7% >= 25% holder trail).
+    let mut st = ExitState::new(dec!(0.35), 0);
+    st.high_pnl_pct = dec!(80);
+    st.high_water_mark = dec!(0.63);
+
+    // Inside exit_grace_sec (< 3s): trailing stop waits.
+    let pullback = book(0.54, 0.55);
+    assert!(
+        decide_exit(ExitTickInput {
+            entry_price: dec!(0.35),
+            book: Some(&pullback),
+            fallback_price: None,
+            time_left_sec: 120,
+            hold_sec: 2,
+            state: &st,
+            now_ms: 2_000,
+            cfg: &hv,
+        })
+        .is_none(),
+        "holder trailing stop must respect exit_grace_sec"
+    );
+
+    // After grace: real pullback fires TrailingStop.
+    let d = decide_exit(ExitTickInput {
+        entry_price: dec!(0.35),
+        book: Some(&pullback),
+        fallback_price: None,
+        time_left_sec: 120,
+        hold_sec: 20,
+        state: &st,
+        now_ms: 20_000,
+        cfg: &hv,
+    })
+    .expect("holder_view must fire TrailingStop on confirmed pullback from +80% peak");
+    assert_eq!(d.reason, ExitReason::TrailingStop);
+
+    // Single-sided hollow bid wick (bid 0.40, ask 0.80 -> mid 0.60 = +71.4%, drop 8.6% < 25%)
+    // must NOT misfire TrailingStop.
+    let wick = book(0.40, 0.80);
+    assert!(
+        decide_exit(ExitTickInput {
+            entry_price: dec!(0.35),
+            book: Some(&wick),
+            fallback_price: None,
+            time_left_sec: 120,
+            hold_sec: 20,
+            state: &st,
+            now_ms: 20_000,
+            cfg: &hv,
+        })
+        .is_none(),
+        "holder trailing stop must not misfire on a single-sided hollow bid wick"
+    );
+
+    // Wider operator overrides are preserved verbatim by holder_view().
+    let wider = ExitConfig {
+        trailing_min_high_pct: dec!(85),
+        min_trail_pct: dec!(30),
+        ..ExitConfig::default()
+    }
+    .holder_view();
+    assert_eq!(wider.trailing_min_high_pct, dec!(85));
+    assert_eq!(wider.min_trail_pct, dec!(30));
+
+    // Disabling trailing_enabled on the parent ExitConfig turns it off in holder_view too.
+    let off = ExitConfig {
+        trailing_enabled: false,
+        ..ExitConfig::default()
+    }
+    .holder_view();
+    assert!(!off.trailing_enabled);
+    assert!(
+        decide_exit(ExitTickInput {
+            entry_price: dec!(0.35),
+            book: Some(&pullback),
+            fallback_price: None,
+            time_left_sec: 120,
+            hold_sec: 20,
+            state: &st,
+            now_ms: 20_000,
+            cfg: &off,
+        })
+        .is_none(),
+        "operator disabling trailing_enabled must disable holder trailing stop"
+    );
+}
+
+#[test]
 fn conditional_stop_loss_guard_blocks_last_minute_and_wide_spread() {
     let defaults = ExitConfig::default();
     assert_eq!(defaults.stop_min_time_left_sec, 0);
-    assert_eq!(defaults.stop_max_spread, Decimal::ZERO);
-    assert!(!defaults.stop_require_spot_flip);
+    assert_eq!(defaults.stop_max_spread, dec!(0.05));
+    assert!(defaults.stop_require_spot_flip);
 
     let tight_book = book(0.50, 0.52); // spread = 0.02 <= 0.05
     let wide_book = book(0.50, 0.58); // spread = 0.08 > 0.05
     let st = ExitState::new(dec!(0.70), 0);
 
     for simple in [false, true] {
-        // Under factory defaults, neither last-minute time_left nor a wide crash
-        // spread silently vetoes an active StopLoss.
+        // Under factory defaults, tight-spread late-round StopLoss still fires
+        // (stop_min_time_left_sec = 0), while wide-spread (> $0.05) thin-book
+        // vacuums withhold StopLoss to avoid blind taker hedge sweeps.
         let default_cfg = ExitConfig {
             simple_exit_enabled: simple,
             stop_loss_pct: dec!(20),
@@ -1590,9 +1754,9 @@ fn conditional_stop_loss_guard_blocks_last_minute_and_wide_spread() {
         assert_eq!(
             fire_late_default.map(|d| d.reason),
             Some(ExitReason::StopLoss),
-            "simple={simple}: factory default must NOT block last-minute StopLoss"
+            "simple={simple}: factory default must NOT block tight-spread late-round StopLoss"
         );
-        let fire_wide_default = decide_exit(ExitTickInput {
+        let withheld_wide_default = decide_exit(ExitTickInput {
             entry_price: dec!(0.70),
             book: Some(&wide_book),
             fallback_price: None,
@@ -1602,10 +1766,9 @@ fn conditional_stop_loss_guard_blocks_last_minute_and_wide_spread() {
             now_ms: 20_000,
             cfg: &default_cfg,
         });
-        assert_eq!(
-            fire_wide_default.map(|d| d.reason),
-            Some(ExitReason::StopLoss),
-            "simple={simple}: factory default must NOT block wide-spread StopLoss"
+        assert!(
+            withheld_wide_default.is_none(),
+            "simple={simple}: factory default stop_max_spread=0.05 must withhold wide-spread StopLoss"
         );
 
         // When an operator explicitly opts in to the conditional guards, both
@@ -1667,4 +1830,110 @@ fn conditional_stop_loss_guard_blocks_last_minute_and_wide_spread() {
             "simple={simple}: opt-in wide-spread stop guard must withhold StopLoss"
         );
     }
+}
+
+#[test]
+fn whipsaw_ratchet_filters_flicker_and_tightens_holder_stop() {
+    assert_eq!(WhipsawExitMode::active(), WhipsawExitMode::StopWide);
+    assert_eq!(WhipsawExitMode::StopWide.stop_cap_pct(0), None);
+    assert_eq!(WhipsawExitMode::StopWide.stop_cap_pct(1), Some(dec!(50)));
+    assert_eq!(WhipsawExitMode::StopWide.stop_cap_pct(2), Some(dec!(30)));
+
+    let cfg = ExitConfig::default().holder_view();
+    let entry = dec!(0.50);
+    let mut st = ExitState::new(entry, 0);
+
+    // Small 1-2c flicker (-4% -> +2%) stays inside (-8%, +5%) hysteresis band.
+    update_exit_state(&mut st, entry, Some(&book(0.48, 0.49)), 1_000, &cfg);
+    update_exit_state(&mut st, entry, Some(&book(0.51, 0.52)), 2_000, &cfg);
+    assert_eq!(st.whipsaw_rebounds, 0);
+    assert!(!st.whipsaw_in_drawdown);
+
+    // Cycle 1: dip -10% (0.45) then rebound +6% (0.53) -> 1 rebound -> 50% cap.
+    update_exit_state(&mut st, entry, Some(&book(0.45, 0.46)), 3_000, &cfg);
+    assert!(st.whipsaw_in_drawdown);
+    update_exit_state(&mut st, entry, Some(&book(0.53, 0.54)), 4_000, &cfg);
+    assert_eq!(st.whipsaw_rebounds, 1);
+    assert!(!st.whipsaw_in_drawdown);
+
+    // At -40% (0.30): still above 50% cap after 1 rebound -> no StopLoss.
+    let v_no_stop = decide_exit(ExitTickInput {
+        entry_price: entry,
+        book: Some(&book(0.30, 0.32)),
+        fallback_price: None,
+        time_left_sec: 120,
+        hold_sec: 25,
+        state: &st,
+        now_ms: 25_000,
+        cfg: &cfg,
+    });
+    assert!(v_no_stop.is_none());
+
+    // At -52% (0.24): breaches 50% cap (even though holder_stop_pct is 60%) -> StopLoss.
+    let v_stop_1 = decide_exit(ExitTickInput {
+        entry_price: entry,
+        book: Some(&book(0.24, 0.26)),
+        fallback_price: None,
+        time_left_sec: 120,
+        hold_sec: 25,
+        state: &st,
+        now_ms: 25_000,
+        cfg: &cfg,
+    });
+    assert_eq!(v_stop_1.map(|v| v.reason), Some(ExitReason::StopLoss));
+
+    // Cycle 2: another -10% -> +6% -> 2 rebounds -> 30% cap.
+    update_exit_state(&mut st, entry, Some(&book(0.45, 0.46)), 30_000, &cfg);
+    update_exit_state(&mut st, entry, Some(&book(0.53, 0.54)), 31_000, &cfg);
+    assert_eq!(st.whipsaw_rebounds, 2);
+
+    // At -32% (0.34): breaches 30% cap after 2nd rebound -> StopLoss.
+    let v_stop_2 = decide_exit(ExitTickInput {
+        entry_price: entry,
+        book: Some(&book(0.34, 0.36)),
+        fallback_price: None,
+        time_left_sec: 120,
+        hold_sec: 35,
+        state: &st,
+        now_ms: 35_000,
+        cfg: &cfg,
+    });
+    assert_eq!(v_stop_2.map(|v| v.reason), Some(ExitReason::StopLoss));
+}
+
+#[test]
+fn counter_consensus_mode_defaults_to_stop_strict() {
+    assert_eq!(
+        CounterConsensusExitMode::active(),
+        CounterConsensusExitMode::StopStrict
+    );
+    assert_eq!(
+        CounterConsensusExitMode::StopStrict.sibling_decided_thresholds(),
+        (dec!(0.75), 6.0)
+    );
+    assert_eq!(
+        CounterConsensusExitMode::StopStrict.stop_cap_pct(),
+        Some(dec!(25))
+    );
+    assert_eq!(CounterConsensusExitMode::Off.stop_cap_pct(), None);
+}
+
+#[test]
+fn profit_hedge_maker_thresholds_fast_tp_for_obi_pressure_preserves_other_convexity() {
+    assert_eq!(
+        profit_hedge_maker_thresholds("obi_pressure_5m_maker"),
+        (dec!(40), dec!(20), dec!(6))
+    );
+    assert_eq!(
+        profit_hedge_maker_thresholds("reversion_fade_5m_maker"),
+        (dec!(120), dec!(65), dec!(15))
+    );
+    assert_eq!(
+        profit_hedge_maker_thresholds("ask_exhaustion_5m_maker"),
+        (
+            HOLDER_PROFIT_HEDGE_MAKER_ARM_PCT,
+            HOLDER_PROFIT_HEDGE_MAKER_PULLBACK_ARM_PCT,
+            HOLDER_PROFIT_HEDGE_MAKER_PULLBACK_DROP_PCT,
+        )
+    );
 }

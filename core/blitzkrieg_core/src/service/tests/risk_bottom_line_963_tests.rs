@@ -856,6 +856,54 @@ fn same_direction_round_cap_blocks_third_stack_but_allows_opposite_and_next_roun
 }
 
 #[test]
+fn operator_manual_orders_bypass_same_direction_round_cap() {
+    let cfg = CoreConfig {
+        risk: RiskConfig {
+            max_order_notional: dec!(100),
+            ..Default::default()
+        },
+        dry_seed_balance: dec!(1000),
+        positions: PositionConfig {
+            max_positions: 10,
+            max_same_direction_per_round: 2,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut c = Core::new(cfg);
+    c.spot_panic_guard = crate::spot_panic::SpotPanicGuard::disabled();
+    c.set_balance(dec!(1000));
+    let t = 1_700_000_000_000i64;
+    let slot = 1_700_000_000i64;
+
+    // Two automated UP entries fill the same-direction round cap (2/2).
+    for (tok, asset, key) in [("tok-op-btc", "BTC", "op-1"), ("tok-op-eth", "ETH", "op-2")] {
+        c.book_snapshot(tok, vec![], vec![(dec!(0.60), dec!(500))], t);
+        let mut req = fault_order_on(tok, asset, "up", dec!(0.60), dec!(5), key);
+        req.round_slot = slot;
+        c.place(req, 0, t).expect("first two entries allowed");
+    }
+
+    // 3rd automated UP entry is still blocked by same_direction_round_cap.
+    c.book_snapshot("tok-op-sol", vec![], vec![(dec!(0.60), dec!(500))], t);
+    let mut auto_req = fault_order_on("tok-op-sol", "SOL", "up", dec!(0.60), dec!(5), "op-auto3");
+    auto_req.round_slot = slot;
+    let err = c.place(auto_req, 0, t).unwrap_err();
+    assert!(
+        err.message.contains("same_direction_round_cap"),
+        "automated 3rd stack must remain blocked, got: {err}"
+    );
+
+    // Manual `operator` order in the same round and direction bypasses the cap.
+    c.book_snapshot("tok-op-link", vec![], vec![(dec!(0.60), dec!(500))], t);
+    let mut manual_req = fault_order_on("tok-op-link", "LINK", "up", dec!(0.60), dec!(5), "op-m3");
+    manual_req.strategy = "operator".into();
+    manual_req.round_slot = slot;
+    c.place(manual_req, 0, t)
+        .expect("operator manual order must bypass same_direction_round_cap");
+}
+
+#[test]
 fn high_vol_entry_price_cap_blocks_over_092_buy_in_elevated_regime() {
     let mut c = Core::new(CoreConfig {
         risk: RiskConfig {
@@ -1490,7 +1538,11 @@ fn tiered_quant_sizing_uses_total_equity_allows_kelly_upside_and_respects_probat
         dry_seed_balance: dec!(100),
         ..Default::default()
     });
-    c.spot_panic_guard = crate::spot_panic::SpotPanicGuard::default();
+    c.spot_panic_guard =
+        crate::spot_panic::SpotPanicGuard::new(crate::spot_panic::SpotPanicConfig {
+            payoff_sizing_enabled: false,
+            ..Default::default()
+        });
     c.set_balance(dec!(100));
     let slot = 5_700_000i64;
     let t_open = slot * 300_000;
@@ -1527,29 +1579,33 @@ fn tiered_quant_sizing_uses_total_equity_allows_kelly_upside_and_respects_probat
         "total equity must preserve open position cost basis"
     );
 
-    // 2. Strong positive Kelly edge at 0.55 (fair prob > 0.80) scales UP above 10 shares
-    //    even though cash balance fell to $75 (total equity is still $100 -> dd_scale = 1.0).
+    // 2. Strong positive Kelly edge at 0.55 (fair prob > 0.80) preserves full 1.0x
+    //    configured budget (10 shares) without silently amplifying above the operator's
+    //    size_pct cap, even though cash fell to $75 (total equity stays $100 -> dd_scale = 1.0).
     let mut strong = fault_order_on("tok-up-k", "BTC", "up", dec!(0.55), dec!(10), "kelly-up");
     strong.mode = FillPolicy::Maker;
     strong.strategy = "reversion_fade_5m_maker".into();
     strong.round_slot = slot;
     assert!(c.apply_tiered_quant_sizing(&mut strong, "reversion_fade_5m_maker", 100, true, t_now));
-    assert!(
-        strong.size > dec!(10) && strong.size <= dec!(13.5),
-        "positive Kelly edge must scale above default 10 shares, got {}",
+    assert_eq!(
+        strong.size,
+        dec!(10),
+        "positive Kelly edge must keep full 1.0x configured size without amplifying above 10 shares, got {}",
         strong.size
     );
 
     // 3. Admitted Probation strategy applies 0.25x throttle and is NOT clobbered back to min_shares=10.
+    // Use 24 shares so the 0.25x target (6.0) stays above Polymarket's 5-share venue floor.
     c.lifecycle_registry.admit("late_drift_5m_maker");
-    let mut prob_req = fault_order_on("tok-prob", "BTC", "up", dec!(0.55), dec!(10), "prob-sz");
+    let mut prob_req = fault_order_on("tok-prob", "BTC", "up", dec!(0.55), dec!(24), "prob-sz");
     prob_req.mode = FillPolicy::Maker;
     prob_req.strategy = "late_drift_5m_maker".into();
     prob_req.round_slot = slot;
     assert!(c.apply_tiered_quant_sizing(&mut prob_req, "late_drift_5m_maker", 100, true, t_now));
-    assert!(
-        prob_req.size < dec!(10),
-        "probation throttle must downsize below default min_shares=10, got {}",
+    assert_eq!(
+        prob_req.size,
+        dec!(8.10),
+        "probation throttle must downsize 24 -> 8.10 shares without clobbering back to min_shares=10, got {}",
         prob_req.size
     );
 }
@@ -2220,4 +2276,160 @@ fn engine_evaluate_cancels_resting_buy_same_tick_on_strategy_break() {
         c.ome.live_for("tok-mm-break", Side::Buy).is_empty(),
         "resting BUY {oid} must be cancelled on the same tick strategy emits a break"
     );
+}
+
+#[test]
+fn smart_route_upgrade_suppressed_in_defensive_or_elevated_regime() {
+    let mut c = Core::new(CoreConfig {
+        risk: RiskConfig {
+            max_order_notional: dec!(100),
+            ..Default::default()
+        },
+        dry_seed_balance: dec!(1000),
+        default_round_duration_sec: 300,
+        round_duration_sec: 300,
+        ..Default::default()
+    });
+    let sp_cfg = crate::spot_panic::SpotPanicConfig {
+        enabled: true,
+        auto_route: true,
+        ..Default::default()
+    };
+    c.spot_panic_guard = crate::spot_panic::SpotPanicGuard::new(sp_cfg);
+    c.set_balance(dec!(1000));
+    let t = 1_700_000_000_000i64;
+    c.book_snapshot(
+        "tok-def",
+        vec![(dec!(0.88), dec!(200))],
+        vec![(dec!(0.90), dec!(200))],
+        t,
+    );
+
+    c.spot_panic_guard.enter_unsure("chop stress".into(), t);
+    let mut req = fault_order_on("tok-def", "BTC", "up", dec!(0.88), dec!(10), "sr-def-1");
+    req.mode = FillPolicy::Maker;
+    req.strategy = "trend_pullback_5m_maker".into();
+    c.apply_smart_route_execution_upgrade(&mut req, 90);
+    assert_eq!(
+        req.mode,
+        FillPolicy::Maker,
+        "defensive or unsure regime must suppress Maker->Taker upgrade"
+    );
+}
+
+#[test]
+fn taker_fee_budget_circuit_breaker_halts_non_exit_taker_upgrades() {
+    let mut c = Core::new(CoreConfig {
+        risk: RiskConfig {
+            max_order_notional: dec!(100),
+            ..Default::default()
+        },
+        dry_seed_balance: dec!(1000),
+        default_round_duration_sec: 300,
+        round_duration_sec: 300,
+        ..Default::default()
+    });
+    let sp_cfg = crate::spot_panic::SpotPanicConfig {
+        enabled: true,
+        auto_route: true,
+        ..Default::default()
+    };
+    c.spot_panic_guard = crate::spot_panic::SpotPanicGuard::new(sp_cfg);
+    c.set_balance(dec!(1000));
+    let t = 1_700_000_000_000i64;
+    c.book_snapshot(
+        "tok-fee",
+        vec![(dec!(0.88), dec!(200))],
+        vec![(dec!(0.90), dec!(200))],
+        t,
+    );
+
+    let mk_trade = |id: String,
+                    strategy: &str,
+                    gross: Decimal,
+                    fees: Decimal,
+                    net: Decimal,
+                    was_maker_entry: bool| crate::trade::TradeRecord {
+        id,
+        strategy: strategy.into(),
+        asset: "BTC".into(),
+        direction: "up".into(),
+        token_id: "tok-fee".into(),
+        condition_id: "cond-fee".into(),
+        account_id: blitzkrieg_market_api::default_account_id(),
+        entry_price: dec!(0.88),
+        exit_price: dec!(0.90),
+        shares: dec!(20),
+        cost_usd: dec!(20),
+        gross_pnl_usd: gross,
+        entry_fee_pct: Decimal::ZERO,
+        exit_fee_pct: Decimal::ZERO,
+        fees_usd: fees,
+        net_pnl_usd: net,
+        net_pnl_pct: Decimal::ZERO,
+        hold_time_sec: 30,
+        entry_time: 1_700_000_000_000,
+        exit_time: 1_700_000_030_000,
+        exit_reason: "settlement".into(),
+        was_maker_entry,
+        was_maker_exit: true,
+        market_price_at_entry: dec!(0.88),
+        market_price_at_exit: dec!(0.90),
+        high_pnl_pct: Decimal::ZERO,
+        low_pnl_pct: Decimal::ZERO,
+        venue: String::new(),
+        source: "venue".into(),
+        original_fallback_price: None,
+        price_source: String::new(),
+    };
+
+    let mut burning = Vec::new();
+    for i in 0..6 {
+        burning.push(mk_trade(
+            format!("t-burn-{i}"),
+            "fee_burner_maker",
+            dec!(0.40),
+            dec!(0.25),
+            dec!(0.15),
+            false,
+        ));
+    }
+    c.recent_verified_trades
+        .insert("fee_burner_maker".into(), burning.into());
+
+    assert!(c.is_taker_fee_budget_breached("fee_burner_maker"));
+    let mut req = fault_order_on("tok-fee", "BTC", "up", dec!(0.88), dec!(10), "sr-fee-1");
+    req.mode = FillPolicy::Maker;
+    req.strategy = "fee_burner_maker".into();
+    c.apply_smart_route_execution_upgrade(&mut req, 90);
+    assert_eq!(
+        req.mode,
+        FillPolicy::Maker,
+        "breached taker fee budget must keep order as 0%-fee Maker"
+    );
+
+    let mut mtt = fault_order_on("tok-fee", "BTC", "up", dec!(0.90), dec!(10), "sr-fee-2");
+    mtt.mode = FillPolicy::MakerThenTaker;
+    mtt.strategy = "fee_burner_maker".into();
+    c.upgrade_crossing_maker_then_taker_entry(&mut mtt, t);
+    assert_eq!(
+        mtt.mode,
+        FillPolicy::MakerThenTaker,
+        "breached taker fee budget must suppress crossing MakerThenTaker->Taker fast path"
+    );
+
+    let mut maker_only = Vec::new();
+    for i in 0..8 {
+        maker_only.push(mk_trade(
+            format!("t-mk-{i}"),
+            "clean_maker_strat_maker",
+            dec!(0.10),
+            dec!(0.05),
+            dec!(0.05),
+            true,
+        ));
+    }
+    c.recent_verified_trades
+        .insert("clean_maker_strat_maker".into(), maker_only.into());
+    assert!(!c.is_taker_fee_budget_breached("clean_maker_strat_maker"));
 }

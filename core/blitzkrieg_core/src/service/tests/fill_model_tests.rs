@@ -478,6 +478,115 @@ fn a_post_only_maker_that_crosses_at_submission_is_refused_like_live() {
     assert!(c.ledger().is_balanced());
 }
 
+#[test]
+fn would_cross_entry_escalation_caps_slippage_at_two_cents_above_quoted_price() {
+    let mut c = core_with(FillModel::default());
+    // Thin ask: 2 shares at 0.40, remaining depth jumped to 0.55 (+15c slippage).
+    // A MakerThenTaker BUY quoted at 0.40 for 10 shares hits WouldCross, and its
+    // entry escalation MUST cap the chase at 0.42 (never sweeping 0.55..0.99).
+    c.book_snapshot(
+        "tok",
+        vec![],
+        vec![(dec!(0.40), dec!(2)), (dec!(0.55), dec!(100))],
+        900,
+    );
+    let (_, status) = c
+        .place(
+            buy(FillPolicy::MakerThenTaker, dec!(0.40), dec!(10)),
+            60_000,
+            1_000,
+        )
+        .unwrap();
+    assert_eq!(status, OrderStatus::Rejected);
+    assert!(
+        c.positions().open_positions().is_empty(),
+        "entry WouldCross escalation must not sweep past signal + 2c slippage cap"
+    );
+    assert_eq!(c.ledger().balance(), dec!(1000));
+
+    // When depth sits within 2c (2 shares @ 0.40 + 20 shares @ 0.42), escalation fills cleanly.
+    c.book_snapshot(
+        "tok",
+        vec![],
+        vec![(dec!(0.40), dec!(2)), (dec!(0.42), dec!(20))],
+        1_500,
+    );
+    let mut req2 = buy(FillPolicy::MakerThenTaker, dec!(0.40), dec!(10));
+    req2.internal_key = "test-capped-ok".into();
+    let (_, status2) = c.place(req2, 60_000, 1_600).unwrap();
+    assert_eq!(status2, OrderStatus::Rejected);
+    assert_eq!(c.positions().open_positions().len(), 1);
+    assert!(
+        c.positions().open_positions()[0].entry_price <= dec!(0.42),
+        "escalated entry fill must stay within 2c cap"
+    );
+}
+
+#[test]
+fn would_cross_entry_escalation_shrinks_to_available_depth_within_cap_when_at_least_five_shares() {
+    let mut c = core_with(FillModel::default());
+    // Real-world 5m thin-book shape: strategy requests 102.48 shares @ 0.63,
+    // while book has only 5 @ 0.63 + 10 @ 0.64 + 30 @ 0.65 = 45.00 shares <= 0.65
+    // (+2c cap) and 125.4 @ 0.66. Escalation must shrink-chase 45.00 shares
+    // instead of abandoning the entire order.
+    c.book_snapshot(
+        "tok",
+        vec![(dec!(0.62), dec!(50))],
+        vec![
+            (dec!(0.63), dec!(5)),
+            (dec!(0.64), dec!(10)),
+            (dec!(0.65), dec!(30)),
+            (dec!(0.66), dec!(125.4)),
+        ],
+        900,
+    );
+    let (_, status) = c
+        .place(
+            buy(FillPolicy::MakerThenTaker, dec!(0.63), dec!(102.48)),
+            5_000,
+            1_000,
+        )
+        .unwrap();
+    assert_eq!(status, OrderStatus::Rejected);
+    assert_eq!(c.positions().open_positions().len(), 1);
+    let pos = &c.positions().open_positions()[0];
+    assert_eq!(pos.shares, dec!(45));
+    assert!(
+        pos.entry_price <= dec!(0.65),
+        "shrunk chase must stay within +2c cap, got {}",
+        pos.entry_price
+    );
+    assert!(c.ledger().is_balanced());
+}
+
+#[test]
+fn crossing_maker_then_taker_entry_upgrades_directly_to_taker_bounded_by_depth() {
+    let mut c = core_with(FillModel::default());
+    c.book_snapshot(
+        "tok",
+        vec![(dec!(0.62), dec!(50))],
+        vec![
+            (dec!(0.63), dec!(5)),
+            (dec!(0.64), dec!(10)),
+            (dec!(0.65), dec!(30)),
+            (dec!(0.66), dec!(125.4)),
+        ],
+        900,
+    );
+    let mut req = buy(FillPolicy::MakerThenTaker, dec!(0.63), dec!(102.48));
+    c.upgrade_crossing_maker_then_taker_entry(&mut req, 1_000);
+    assert_eq!(req.mode, FillPolicy::Taker);
+    assert_eq!(req.price, dec!(0.65));
+    assert_eq!(req.size, dec!(45));
+
+    // Passive MakerThenTaker below best_ask must stay MakerThenTaker.
+    let mut passive = buy(FillPolicy::MakerThenTaker, dec!(0.62), dec!(20));
+    c.upgrade_crossing_maker_then_taker_entry(&mut passive, 1_000);
+    assert_eq!(passive.mode, FillPolicy::MakerThenTaker);
+    assert_eq!(passive.price, dec!(0.62));
+    assert_eq!(passive.size, dec!(20));
+}
+
 /// A plain `Maker` order has no escalation contract: the same crossing
 /// POST is refused, nothing fills, no position exists — the live parity
 /// for pure passive orders.

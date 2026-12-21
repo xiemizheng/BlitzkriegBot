@@ -28,7 +28,7 @@ const DOWN: &str = "pmm-dn";
 
 fn package_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../user_layer/strategies_lua/passive_market_maker")
+        .join("tests/fixtures/strategies_lua/passive_market_maker")
 }
 
 fn make_book(token: &str, bid: Decimal, ask: Decimal, ts: i64) -> OrderbookSnapshot {
@@ -339,20 +339,21 @@ fn market_making_phase0_shadow_blocks_opening_entries_auto_routes_off_and_keeps_
     assert_eq!(st0.phase, "phase0_shadow");
     assert!(!st0.live_entries_allowed);
 
-    // 2. Register both late_drift_5m_maker and passive_market_maker, enable
+    // 2. Register both elevated_vol_breakout_maker and passive_market_maker, enable
     //    passive_market_maker manually; auto-routing in Normal regime must enable
-    //    late_drift_5m_maker while actively disabling passive_market_maker.
+    //    elevated_vol_breakout_maker while actively disabling passive_market_maker.
     let loaded = load_lua_package(&package_dir()).expect("passive_market_maker package must load");
     let adapter = LuaEngineAdapter::new(loaded.strategy, loaded.tunables).declare_entry_maker(true);
-    let calm_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../user_layer/strategies_lua/late_drift_5m_maker");
-    let calm_loaded = load_lua_package(&calm_dir).expect("late_drift_5m_maker package must load");
-    let calm_adapter =
-        LuaEngineAdapter::new(calm_loaded.strategy, calm_loaded.tunables).declare_entry_maker(true);
+    let normal_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../user_layer/strategies_lua/elevated_vol_breakout_maker");
+    let normal_loaded =
+        load_lua_package(&normal_dir).expect("elevated_vol_breakout_maker package must load");
+    let normal_adapter = LuaEngineAdapter::new(normal_loaded.strategy, normal_loaded.tunables)
+        .declare_entry_maker(true);
     let mut engine = Engine::new(EngineConfig::default());
     engine
-        .register_user_strategy(Box::new(calm_adapter), "test".to_string())
-        .expect("register late_drift_5m_maker");
+        .register_user_strategy(Box::new(normal_adapter), "test".to_string())
+        .expect("register elevated_vol_breakout_maker");
     engine
         .register_user_strategy(Box::new(adapter), "test".to_string())
         .expect("register passive_market_maker");
@@ -370,8 +371,8 @@ fn market_making_phase0_shadow_blocks_opening_entries_auto_routes_off_and_keeps_
     );
     assert!(
         c.enabled_strategy_names()
-            .contains(&"late_drift_5m_maker".to_string()),
-        "Normal regime must keep late_drift_5m_maker enabled"
+            .contains(&"elevated_vol_breakout_maker".to_string()),
+        "Normal regime must keep elevated_vol_breakout_maker enabled"
     );
     assert!(
         !c.enabled_strategy_names()
@@ -593,7 +594,7 @@ fn slow_mm_persists_config_syncs_passive_mm_and_reports_real_live_telemetry_with
     assert!(st_live.live.open_notional_usd > 4.0);
     assert!(st_live.live.resting_buy_notional_usd > 9.0);
     assert!(st_live.live.bulkhead_enabled);
-    assert!((st_live.live.bulkhead_allocation_pct - 30.0).abs() < 0.01);
+    assert!((st_live.live.bulkhead_allocation_pct - 25.0).abs() < 0.01);
 
     // 3. Emergency pull_quotes cancels the resting opening BUY while keeping closing SELL alive.
     let st_pulled = c1.slow_mm_set_config(SlowMmConfigPatch {

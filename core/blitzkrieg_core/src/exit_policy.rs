@@ -127,6 +127,12 @@ pub struct ExitState {
     pub last_progress_at: i64,
     pub last_progress_pct: Decimal,
     pub initial_depth: Decimal,
+    /// True once unrealized PnL dipped past the whipsaw drawdown hysteresis band.
+    #[serde(default)]
+    pub whipsaw_in_drawdown: bool,
+    /// Number of valid loss-to-profit whipsaw cycles observed on this position.
+    #[serde(default)]
+    pub whipsaw_rebounds: u32,
 }
 
 impl ExitState {
@@ -146,6 +152,8 @@ impl ExitState {
             last_progress_at: now_ms,
             last_progress_pct: Decimal::ZERO,
             initial_depth: Decimal::ZERO,
+            whipsaw_in_drawdown: false,
+            whipsaw_rebounds: 0,
         }
     }
 }
@@ -719,6 +727,16 @@ pub fn update_exit_state_interval<B: BookScalarView + ?Sized>(
     if pct > Decimal::ZERO {
         state.was_ever_positive = true;
     }
+    let whipsaw_mode = WhipsawExitMode::active();
+    if whipsaw_mode != WhipsawExitMode::Off {
+        let (dd_trigger, rb_trigger) = whipsaw_mode.hysteresis_pct();
+        if pct <= -dd_trigger {
+            state.whipsaw_in_drawdown = true;
+        } else if state.whipsaw_in_drawdown && pct >= rb_trigger {
+            state.whipsaw_rebounds = state.whipsaw_rebounds.saturating_add(1);
+            state.whipsaw_in_drawdown = false;
+        }
+    }
 
     if val > state.high_water_mark {
         state.high_water_mark = val;
@@ -948,7 +966,14 @@ pub fn decide_exit_verdict(input: ExitTickInput) -> ExitVerdict {
         {
             return ExitVerdict::exit(ExitReason::TakeProfit, false, None);
         }
-        let stop_pct = effective_stop_pct(cfg.stop_loss_pct, time_left_sec, cfg);
+        let mut stop_pct = effective_stop_pct(cfg.stop_loss_pct, time_left_sec, cfg);
+        if let Some(whipsaw_cap) = WhipsawExitMode::active().stop_cap_pct(state.whipsaw_rebounds) {
+            stop_pct = if stop_pct > Decimal::ZERO {
+                stop_pct.min(whipsaw_cap)
+            } else {
+                whipsaw_cap
+            };
+        }
         // During `exit_grace_sec` right after a fill, withhold protective
         // StopLoss when the offer side has not even dropped below `entry_price`
         // (`best_ask >= entry_price`) and the mid has not breached `-stop_pct`
@@ -1019,14 +1044,20 @@ pub fn decide_exit_verdict(input: ExitTickInput) -> ExitVerdict {
                 });
             }
         }
-        if profit_judge.is_some()
+        if hold_sec >= cfg.exit_grace_sec
+            && profit_judge.is_some()
             && cfg.trailing_enabled
             && state.high_pnl_pct >= cfg.trailing_min_high_pct
         {
+            // Honor the wick guard when a single-sided bid dislocation is
+            // present so a 1-tick hollow bid never knocks out a winning holder.
+            let trailing_pct = stop_ref
+                .filter(|r| r.suppressed_bid.is_some())
+                .map_or(pct, |r| pnl_pct(r.price, entry_price));
             let profit_trail = get_profit_trail_pct(state.high_pnl_pct, cfg);
             let time_trail = get_time_trail_pct(time_left_sec);
             let trail = cfg.min_trail_pct.max(profit_trail.min(time_trail));
-            if state.high_pnl_pct - pct >= trail {
+            if state.high_pnl_pct - trailing_pct >= trail {
                 return ExitVerdict::exit(ExitReason::TrailingStop, false, None);
             }
         }

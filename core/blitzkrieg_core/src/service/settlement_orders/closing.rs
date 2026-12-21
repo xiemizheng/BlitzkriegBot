@@ -597,38 +597,42 @@ impl Core {
                 }
             }
         }
-        let prev_state = self.lifecycle_registry.state_of(&closed.strategy);
-        let prev_degraded = self.lifecycle_registry.degraded_since(&closed.strategy);
-        let prev_archived_len = self.lifecycle_registry.archived_records().len();
-        let decision = self
-            .lifecycle_registry
-            .evaluate_and_apply(&closed.strategy, &slice, now_ms);
-        if self.lifecycle_registry.degraded_since(&closed.strategy) != prev_degraded
-            || self.lifecycle_registry.archived_records().len() != prev_archived_len
+        if self.lifecycle_registry.is_graveyard_enabled()
+            && self.lifecycle_registry.should_auto_govern(&closed.strategy)
         {
-            self.persist_lifecycle_state();
-        }
-        if decision.next_state != prev_state {
-            let msg = format!(
-                "lifecycle_gate [{}]: {:?} -> {:?} ({})",
-                closed.strategy, prev_state, decision.next_state, decision.reason
-            );
-            tracing::warn!("{msg}");
-            if decision.next_state == crate::lifecycle_gate::LifecycleState::Retired {
-                self.emit(Event::RiskAlert {
-                    code: CoreErrorCode::RiskRejected,
-                    message: msg.clone(),
-                });
-                self.emit_alert(blitzkrieg_market_api::SystemAlertEvent {
-                    level: blitzkrieg_market_api::AlertLevel::Warn,
-                    event_type: blitzkrieg_market_api::AlertEventType::Custom(
-                        "lifecycle_strategy_retired".to_string(),
-                    ),
-                    account_id: Some(closed.account_id.as_str().to_string()),
-                    venue: None,
-                    message: msg,
-                    timestamp_ms: now_ms,
-                });
+            let prev_state = self.lifecycle_registry.state_of(&closed.strategy);
+            let prev_degraded = self.lifecycle_registry.degraded_since(&closed.strategy);
+            let prev_archived_len = self.lifecycle_registry.archived_records().len();
+            let decision =
+                self.lifecycle_registry
+                    .evaluate_and_apply(&closed.strategy, &slice, now_ms);
+            if self.lifecycle_registry.degraded_since(&closed.strategy) != prev_degraded
+                || self.lifecycle_registry.archived_records().len() != prev_archived_len
+            {
+                self.persist_lifecycle_state();
+            }
+            if decision.next_state != prev_state {
+                let msg = format!(
+                    "lifecycle_gate [{}]: {:?} -> {:?} ({})",
+                    closed.strategy, prev_state, decision.next_state, decision.reason
+                );
+                tracing::warn!("{msg}");
+                if decision.next_state == crate::lifecycle_gate::LifecycleState::Retired {
+                    self.emit(Event::RiskAlert {
+                        code: CoreErrorCode::RiskRejected,
+                        message: msg.clone(),
+                    });
+                    self.emit_alert(blitzkrieg_market_api::SystemAlertEvent {
+                        level: blitzkrieg_market_api::AlertLevel::Warn,
+                        event_type: blitzkrieg_market_api::AlertEventType::Custom(
+                            "lifecycle_strategy_retired".to_string(),
+                        ),
+                        account_id: Some(closed.account_id.as_str().to_string()),
+                        venue: None,
+                        message: msg,
+                        timestamp_ms: now_ms,
+                    });
+                }
             }
         }
         // Persist updated per-account high-water equity to SQLite kernel_meta
@@ -653,11 +657,17 @@ impl Core {
                 self.account_peak_equity.insert(acct, total_equity);
                 if let Some(store) = self.store.as_deref() {
                     let scope = crate::store::AccountScope::new(&closed.account_id);
-                    let _ = store.put_setting(
+                    if let Err(e) = store.put_setting(
                         scope,
                         "quant.peak_equity_usd",
                         Some(&total_equity.to_string()),
-                    );
+                    ) {
+                        tracing::warn!(
+                            account = %closed.account_id,
+                            error = ?e,
+                            "quant.peak_equity_usd persistence failed"
+                        );
+                    }
                 }
             }
         }
@@ -684,24 +694,73 @@ impl Core {
         }
     }
 
-    pub(crate) fn persist_lifecycle_state(&self) {
-        let Some(store) = self.store.as_deref() else {
-            return;
-        };
-        let state = self.lifecycle_registry.export_persistence_state();
-        if let Ok(json) = serde_json::to_string(&state) {
+    pub(crate) fn hydrate_lifecycle_from_boot_trades(
+        &mut self,
+        now_ms: i64,
+        allow_auto_retire: bool,
+    ) {
+        let mut strategies: Vec<String> = self.recent_verified_trades.keys().cloned().collect();
+        strategies.sort();
+        for strategy in strategies {
+            if crate::spot_panic::SpotPanicGuard::is_canonical_managed_strategy(&strategy) {
+                continue;
+            }
+            if let Some(hist) = self.recent_verified_trades.get(&strategy) {
+                let slice: Vec<crate::trade::TradeRecord> = hist.iter().cloned().collect();
+                self.lifecycle_registry.hydrate_boot_trades(
+                    &strategy,
+                    &slice,
+                    now_ms,
+                    allow_auto_retire,
+                );
+            }
+        }
+    }
+
+    /// Persist a lifecycle registry snapshot strictly through `StoreApi::put_setting`.
+    /// Returns `Ok(true)` when durably persisted to SQLite, `Ok(false)` on a pure
+    /// in-memory test core (no store and no account risk DB), and `Err(...)` when
+    /// a durable write fails or `StoreApi` is unexpectedly detached while a DB is open.
+    pub(crate) fn persist_lifecycle_registry_strict(
+        &self,
+        registry: &crate::lifecycle_gate::StrategyLifecycleRegistry,
+    ) -> Result<bool, String> {
+        let state = registry.export_persistence_state();
+        let json = serde_json::to_string(&state)
+            .map_err(|e| format!("lifecycle graveyard serialize failed: {e}"))?;
+        if let Some(store) = self.store.as_deref() {
             let default_acct = blitzkrieg_market_api::default_account_id();
             let scope = crate::store::AccountScope::new(&default_acct);
-            if let Err(e) = store.put_setting(
+            match store.put_setting(
                 scope,
                 crate::lifecycle_gate::LIFECYCLE_PERSISTENCE_SETTING,
                 Some(&json),
             ) {
-                tracing::warn!(
-                    error = ?e,
-                    "lifecycle graveyard persistence failed"
-                );
+                Ok(crate::store::WriteOutcome::Persisted) => Ok(true),
+                Ok(crate::store::WriteOutcome::MemoryOnly { reason }) => Err(format!(
+                    "lifecycle graveyard store refused durable write ({reason:?})"
+                )),
+                Err(e) => Err(format!(
+                    "lifecycle graveyard SQLite write failed: {}",
+                    e.message
+                )),
             }
+        } else if self.account_risk_db.is_some() {
+            Err(
+                "lifecycle graveyard persistence fault: StoreApi is not attached while account_risk_db is open"
+                    .to_string(),
+            )
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub(crate) fn persist_lifecycle_state(&self) {
+        if let Err(e) = self.persist_lifecycle_registry_strict(&self.lifecycle_registry) {
+            tracing::warn!(
+                error = %e,
+                "lifecycle graveyard persistence failed"
+            );
         }
     }
 

@@ -149,7 +149,7 @@ function currentSizePct(): number | null {
   return finiteNumber((editBufs.value['sizePct'] ?? '').trim())
 }
 
-/** 实时单笔预算预览：按当前展示账户可用余额 × 下注比例，叠加最小/最大金额范围。 */
+/** 实时单笔预算预览：按当前展示账户可用余额 × 下注比例，叠加最小/最大金额范围；开启对冲止损时附带完整对上限估算。 */
 const liveBudgetPreview = computed<string>(() => {
   const pct = currentSizePct()
   if (pct === null || pct <= 0) return '0 = 关闭比例下单（走固定预算）'
@@ -160,6 +160,13 @@ const liveBudgetPreview = computed<string>(() => {
   const maxUsd = finiteNumber(editBufs.value['maxOrderNotionalUsd'])
   if (minUsd !== null && minUsd > 0 && est < minUsd) est = minUsd
   if (maxUsd !== null && maxUsd > 0 && est > maxUsd) est = maxUsd
+  if (riskDoc.value?.exit.hedgeExitEnabled === true) {
+    const eq = finiteNumber(panel.activeAccountRow?.balance) ?? bal
+    const pairCapPct = Math.min(10, Math.max(pct * 2, 4))
+    const pairMaxUsd = (eq * pairCapPct) / 100
+    const pairCapLabel = Number.isInteger(pairCapPct) ? String(pairCapPct) : pairCapPct.toFixed(1)
+    return `≈ $${est.toFixed(2)} / 单（对冲完整对上限 $${pairMaxUsd.toFixed(2)} / ${pairCapLabel}%，余额 $${bal.toFixed(2)}）`
+  }
   return `≈ $${est.toFixed(2)} / 单（余额 $${bal.toFixed(2)}）`
 })
 
@@ -306,14 +313,14 @@ onMounted(() => void loadRisk())
     <template v-else>
       <!-- 顶部快捷开关：用对冲来止损（智能合成对冲离场） -->
       <div
-        class="mt-3 flex flex-wrap items-center justify-between gap-2.5 rounded-lg border px-3 py-2.5 transition-colors"
+        class="mt-3 flex flex-col items-stretch gap-2.5 rounded-lg border px-3 py-2.5 transition-colors sm:flex-row sm:items-center sm:justify-between"
         :class="hedgeExitEnabled
           ? 'border-up/40 bg-up/10'
           : 'border-line bg-panel-2/40'"
         data-hedge-exit-bar
       >
-        <div class="min-w-0 flex-1">
-          <div class="flex items-center gap-2">
+        <div class="min-w-0 sm:flex-1">
+          <div class="flex flex-wrap items-center gap-2">
             <Shield class="size-3.5 shrink-0" :class="hedgeExitEnabled ? 'text-up' : 'text-faint-fg'" />
             <span class="text-[12.5px] font-semibold text-fg">用对冲来止损</span>
             <Badge :variant="hedgeExitEnabled ? 'up' : 'default'" dot>
@@ -327,6 +334,7 @@ onMounted(() => void loadRisk())
         <Button
           :variant="hedgeExitEnabled ? 'up' : 'outline'"
           size="sm"
+          class="w-full shrink-0 justify-center sm:w-auto"
           :disabled="!hedgeExitSupported || hedgeExitBusy || riskSaving || riskBusy"
           data-hedge-exit-toggle
           @click="toggleHedgeExit"
