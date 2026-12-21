@@ -23,7 +23,8 @@ ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 RUN cargo build --release --locked \
       -p blitzkrieg-launcher \
       -p blitzkrieg-ui-panel \
-      -p polymarket-extension
+      -p polymarket-extension \
+      -p blitzkrieg-strategy-miner
 
 # ---------- Stage 3: runtime ----------
 FROM debian:bookworm-slim
@@ -35,6 +36,10 @@ WORKDIR /app
 # to the working directory / binary location.
 COPY --from=builder /build/target/release/blitzkrieg /app/target/release/blitzkrieg
 COPY --from=builder /build/target/release/blitzkrieg-core /app/target/release/blitzkrieg-core
+# Strategy miner plugin binary — the panel's evolution page probes for it
+# next to the panel binary (target/release/blitzkrieg-strategy-miner);
+# without it one-click mining reports "binary not found".
+COPY --from=builder /build/target/release/blitzkrieg-strategy-miner /app/target/release/blitzkrieg-strategy-miner
 COPY --from=webui /build/webui/dist /app/ui/webapp/webui/dist
 # Second copy in the release-archive shape (<bin>/../webui) the panel
 # probes first — belt and braces if the layout ever changes.
