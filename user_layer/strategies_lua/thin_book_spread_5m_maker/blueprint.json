@@ -1,12 +1,12 @@
 {
   "version": 2,
-  "name": "z_drift_mid_5m_taker",
-  "id": "z_drift_mid_5m_taker",
-  "description": "Volatility-Normalized Brownian Z-Score Mid-Band 5m Taker: captures high-payoff 0.60-0.78 drift across BTC/ETH/SOL/XRP (|z| >= 1.30, tl 25-160s) with -6 bps spot-reversal thesis-death exit.",
+  "name": "thin_book_spread_5m_maker",
+  "id": "thin_book_spread_5m_maker",
+  "description": "Thin-Book Wide-Spread 5m Maker: microstructure-triggered (spread 0.02-0.07) inside-spread post-only Maker gated unconditionally by calm book stability (120s MAD < 0.015, non-falling net >= -0.01, spot v3 <= 35 bps), vol-normalized spot drift (sop >= max(10, 3*vol30), fail-closed BTC align >= 6 bps, px 0.80-0.89, tl 25-140s) and -4 bps spot-reversal thesis-death exit.",
   "meta": {
-    "description": "Volatility-Normalized Brownian Z-Score Mid-Band 5m Taker: captures high-payoff 0.60-0.78 drift across BTC/ETH/SOL/XRP (|z| >= 1.30, tl 25-160s) with -6 bps spot-reversal thesis-death exit.",
+    "description": "Thin-Book Wide-Spread 5m Maker: microstructure-triggered (spread 0.02-0.07) inside-spread post-only Maker gated unconditionally by calm book stability (120s MAD < 0.015, non-falling net >= -0.01, spot v3 <= 35 bps), vol-normalized spot drift (sop >= max(10, 3*vol30), fail-closed BTC align >= 6 bps, px 0.80-0.89, tl 25-140s) and -4 bps spot-reversal thesis-death exit.",
     "holds_to_settlement": true,
-    "entry_maker": false,
+    "entry_maker": true,
     "once_per_round": true,
     "thesis_death": true
   },
@@ -26,7 +26,7 @@
       "params": {
         "field": "tick.time_left_sec",
         "op": "<=",
-        "value": 160
+        "value": 140
       }
     },
     {
@@ -35,7 +35,7 @@
       "params": {
         "field": "tick.price",
         "op": ">=",
-        "value": 0.6
+        "value": 0.8
       }
     },
     {
@@ -44,7 +44,7 @@
       "params": {
         "field": "tick.price",
         "op": "<=",
-        "value": 0.78
+        "value": 0.89
       }
     },
     {

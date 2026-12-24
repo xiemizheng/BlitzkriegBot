@@ -317,10 +317,71 @@ impl Core {
         // 借用结束后 —— 与 poison_alerts 的先收后发同一模式）。
         let pair_refusals = engine.take_pair_refusals();
         let pair_declarations = engine.take_pair_declarations();
+        let sizing_skips = engine.take_sizing_skips();
+        let blocked_candidates: Vec<_> = engine.last_blocked().to_vec();
         self.fast_path.live_force_eval = !drained_exits.is_empty()
             || !pending_breaks.is_empty()
             || !pair_refusals.is_empty()
             || !pair_declarations.is_empty();
+        for skip in sizing_skips {
+            self.signal_audit
+                .record(crate::service::signal_audit::SignalAuditEvent {
+                    ts_ms: skip.ts_ms,
+                    account_id: skip.account_id,
+                    strategy: skip.strategy,
+                    asset: skip.asset,
+                    direction: skip.direction,
+                    token_id: skip.token_id,
+                    mode: "auto".into(),
+                    stage: "engine_sizing".into(),
+                    outcome: "skipped".into(),
+                    cause: skip.cause,
+                    detail: skip.detail,
+                    price: skip.price,
+                    requested_size: skip.requested_size,
+                    final_size: None,
+                    time_left_sec: Some(skip.time_left_sec),
+                    repeat_count: 1,
+                });
+        }
+        for blk in blocked_candidates {
+            let (cause, detail) = match blk.reason {
+                crate::engine::BlockReason::Timing => (
+                    "engine.blocked_timing",
+                    format!("blocked by timing gate (time_left={}s)", blk.time_left_sec),
+                ),
+                crate::engine::BlockReason::Momentum => (
+                    "engine.blocked_momentum",
+                    format!(
+                        "blocked by momentum filter (time_left={}s)",
+                        blk.time_left_sec
+                    ),
+                ),
+                crate::engine::BlockReason::TradingWindow => (
+                    "engine.blocked_window",
+                    "blocked by trading time window".to_string(),
+                ),
+            };
+            self.signal_audit
+                .record(crate::service::signal_audit::SignalAuditEvent {
+                    ts_ms: now_ms,
+                    account_id: blk.account_id,
+                    strategy: blk.strategy,
+                    asset: blk.asset,
+                    direction: blk.direction.as_str().to_string(),
+                    token_id: blk.token_id,
+                    mode: "auto".into(),
+                    stage: "engine_gate".into(),
+                    outcome: "rejected".into(),
+                    cause: cause.into(),
+                    detail,
+                    price: blk.price,
+                    requested_size: Decimal::ZERO,
+                    final_size: None,
+                    time_left_sec: Some(blk.time_left_sec),
+                    repeat_count: 1,
+                });
+        }
         for (name, alert) in poison_alerts {
             self.emit(Event::RiskAlert {
                 code: CoreErrorCode::Internal,
@@ -564,6 +625,16 @@ impl Core {
                     req.token_id, req.price);
                 self.stats
                     .note_illegal_price_rejected(req.account_id.as_str());
+                self.record_signal_audit_req(
+                    &req,
+                    "preflight",
+                    "rejected",
+                    "illegal.price",
+                    format!("non-positive entry price {}", req.price),
+                    None,
+                    Some(time_left_sec),
+                    now_ms,
+                );
                 let acc = self
                     .strategy_accounting
                     .entry(strategy_acc_key(&name, req.account_id.as_str()))
@@ -592,6 +663,19 @@ impl Core {
                         "entry rejected: strategy={name} cause=policy.cooldown account={} \
                          {}s left", req.account_id, (until - now_ms + 999) / 1000);
                     self.stats.note_place_rejected(req.account_id.as_str());
+                    self.record_signal_audit_req(
+                        &req,
+                        "policy",
+                        "rejected",
+                        "policy.cooldown",
+                        format!(
+                            "account policy cooldown {}s left",
+                            (until - now_ms + 999) / 1000
+                        ),
+                        None,
+                        Some(time_left_sec),
+                        now_ms,
+                    );
                     let acc = self
                         .strategy_accounting
                         .entry(strategy_acc_key(&name, req.account_id.as_str()))
@@ -749,6 +833,19 @@ impl Core {
                              budget {budget_usd} USD cannot buy one share at {}",
                             req.price);
                         self.stats.note_place_rejected(req.account_id.as_str());
+                        self.record_signal_audit_req(
+                            &req,
+                            "policy",
+                            "rejected",
+                            crate::execution_policy::PolicyOutput::SKIP_BUCKET,
+                            format!(
+                                "policy budget ${budget_usd:.2} cannot buy 1 share at {}",
+                                req.price
+                            ),
+                            None,
+                            Some(time_left_sec),
+                            now_ms,
+                        );
                         let acc = self
                             .strategy_accounting
                             .entry(strategy_acc_key(&name, req.account_id.as_str()))
@@ -768,6 +865,16 @@ impl Core {
                         "entry refused: strategy={name} account={} policy refusal: {}",
                         req.account_id, refusal.reason);
                     self.stats.note_place_rejected(req.account_id.as_str());
+                    self.record_signal_audit_req(
+                        &req,
+                        "policy",
+                        "rejected",
+                        crate::execution_policy::PolicyOutput::SKIP_BUCKET,
+                        refusal.reason.clone(),
+                        None,
+                        Some(time_left_sec),
+                        now_ms,
+                    );
                     let acc = self
                         .strategy_accounting
                         .entry(strategy_acc_key(&name, req.account_id.as_str()))
@@ -804,9 +911,19 @@ impl Core {
                 });
             if !is_hedge_taker_rescue
                 && !is_account_breaker_only
-                && self.account_gate_permits(&req, now_ms).is_err()
+                && let Err(e) = self.account_gate_permits(&req, now_ms)
             {
                 self.stats.note_place_rejected(req.account_id.as_str());
+                self.record_signal_audit_req(
+                    &req,
+                    "account_gate",
+                    "rejected",
+                    classify_rejection(&e),
+                    e.message.clone(),
+                    None,
+                    Some(time_left_sec),
+                    now_ms,
+                );
                 continue;
             }
             // Smart Routing anti-adverse-selection execution upgrade:
@@ -886,6 +1003,16 @@ impl Core {
                     }
                 }
                 self.stats.note_place_rejected(req.account_id.as_str());
+                self.record_signal_audit_req(
+                    &req,
+                    "market_making_gate",
+                    "rejected",
+                    "market_making.shadow_only",
+                    e.message.clone(),
+                    None,
+                    Some(time_left_sec),
+                    now_ms,
+                );
                 let acc = self
                     .strategy_accounting
                     .entry(strategy_acc_key(&name, req.account_id.as_str()))
@@ -910,6 +1037,16 @@ impl Core {
                     reason = %e.message,
                     "entry refused by risk bulkhead isolation");
                 self.stats.note_place_rejected(req.account_id.as_str());
+                self.record_signal_audit_req(
+                    &req,
+                    "risk_bulkhead",
+                    "rejected",
+                    classify_rejection(&e),
+                    e.message.clone(),
+                    None,
+                    Some(time_left_sec),
+                    now_ms,
+                );
                 continue;
             }
             let intent = crate::arbitration::StrategyIntent::from_request(req);
@@ -991,7 +1128,17 @@ impl Core {
                     crate::arbitration::reason_code(*reason),
                     detail.clone(),
                 ));
-                *acc.rejection_causes.entry(cause).or_default() += 1;
+                *acc.rejection_causes.entry(cause.clone()).or_default() += 1;
+                self.record_signal_audit_req(
+                    &intent.request,
+                    "arbitration",
+                    "rejected",
+                    cause,
+                    format!("gate={gate:?} reason={reason:?} detail={detail}"),
+                    None,
+                    Some(time_left_sec),
+                    now_ms,
+                );
                 // 2026-11-08 pre-release find: while a gate holds (loss
                 // breaker, capacity, …) the strategy re-emits candidates every
                 // tick and this identical INFO line ran at ~34-100 lines/s for
@@ -1041,6 +1188,16 @@ impl Core {
                 *acc.rejection_causes
                     .entry("limit.portfolioNotionalCap".into())
                     .or_default() += 1;
+                self.record_signal_audit_req(
+                    &req,
+                    "strategy_limit",
+                    "rejected",
+                    "limit.portfolioNotionalCap",
+                    reason.clone(),
+                    None,
+                    Some(time_left_sec),
+                    now_ms,
+                );
                 tracing::info!(target: "strategy", "entry rejected: strategy={name} cause=limit.portfolioNotionalCap reason={reason}");
                 continue;
             }
@@ -1066,6 +1223,16 @@ impl Core {
                     .or_default();
                 acc.limit_rejected += 1;
                 *acc.rejection_causes.entry(bucket.into()).or_default() += 1;
+                self.record_signal_audit_req(
+                    &req,
+                    "strategy_limit",
+                    "rejected",
+                    bucket,
+                    reason,
+                    None,
+                    Some(time_left_sec),
+                    now_ms,
+                );
                 continue;
             }
             // E-VA: the batch pre-check passed — HOLD this leg's virtual
@@ -1114,8 +1281,27 @@ impl Core {
             } else {
                 self.config.entry_maker_timeout_ms
             };
+            let audit_req = req.clone();
             match self.place(req, maker_timeout, now_ms) {
-                Ok((_id, status)) => {
+                Ok((order_id, status)) => {
+                    self.record_signal_audit_req(
+                        &audit_req,
+                        "placed",
+                        if status == OrderStatus::Rejected {
+                            "rejected"
+                        } else {
+                            "admitted"
+                        },
+                        if status == OrderStatus::Rejected {
+                            "venue.rejected"
+                        } else {
+                            "order.placed"
+                        },
+                        format!("orderId={order_id} status={status:?}"),
+                        Some(audit_req.size),
+                        Some(time_left_sec),
+                        now_ms,
+                    );
                     if status != OrderStatus::Rejected {
                         self.strategy_accounting
                             .entry(strategy_acc_key(&name, placed_account.as_str()))
@@ -1153,6 +1339,16 @@ impl Core {
                     }
                     self.stats.note_place_rejected(placed_account.as_str());
                     let bucket = classify_rejection(&err);
+                    self.record_signal_audit_req(
+                        &audit_req,
+                        "place_gate",
+                        "rejected",
+                        bucket.clone(),
+                        format!("[{:?}] {}", err.code, err.message),
+                        None,
+                        Some(time_left_sec),
+                        now_ms,
+                    );
                     // E9-c: attach the live reason text verbatim to the receipt
                     // log line so per-strategy accounting and logs tell the
                     // same story.
@@ -1287,6 +1483,7 @@ impl Core {
             .as_ref()
             .map(|e| e.last_time_left_sec())
             .unwrap_or(0);
+        let time_left_sec = policy_time_left_sec;
         let mut placed = 0;
         // #966 seam: per-account cycle-local placement tally so N same-millisecond
         // intents from one account see each other's placements in `open_positions`
@@ -1410,6 +1607,19 @@ impl Core {
                              budget {budget_usd} USD cannot buy one share at {}",
                             req.price);
                         self.stats.note_place_rejected(req.account_id.as_str());
+                        self.record_signal_audit_req(
+                            &req,
+                            "policy",
+                            "rejected",
+                            crate::execution_policy::PolicyOutput::SKIP_BUCKET,
+                            format!(
+                                "policy budget ${budget_usd:.2} cannot buy 1 share at {}",
+                                req.price
+                            ),
+                            None,
+                            Some(time_left_sec),
+                            now_ms,
+                        );
                         let acc = self
                             .strategy_accounting
                             .entry(strategy_acc_key(&name, req.account_id.as_str()))
@@ -1426,6 +1636,16 @@ impl Core {
                         "entry refused: strategy={name} account={} policy refusal: {}",
                         req.account_id, refusal.reason);
                     self.stats.note_place_rejected(req.account_id.as_str());
+                    self.record_signal_audit_req(
+                        &req,
+                        "policy",
+                        "rejected",
+                        crate::execution_policy::PolicyOutput::SKIP_BUCKET,
+                        refusal.reason.clone(),
+                        None,
+                        Some(time_left_sec),
+                        now_ms,
+                    );
                     let acc = self
                         .strategy_accounting
                         .entry(strategy_acc_key(&name, req.account_id.as_str()))
@@ -1532,6 +1752,16 @@ impl Core {
                     }
                 }
                 self.stats.note_place_rejected(req.account_id.as_str());
+                self.record_signal_audit_req(
+                    &req,
+                    "market_making_gate",
+                    "rejected",
+                    "market_making.shadow_only",
+                    e.message.clone(),
+                    None,
+                    Some(time_left_sec),
+                    now_ms,
+                );
                 let acc = self
                     .strategy_accounting
                     .entry(strategy_acc_key(&name, req.account_id.as_str()))
@@ -1628,7 +1858,17 @@ impl Core {
                     crate::arbitration::reason_code(*reason),
                     detail.clone(),
                 ));
-                *acc.rejection_causes.entry(cause).or_default() += 1;
+                *acc.rejection_causes.entry(cause.clone()).or_default() += 1;
+                self.record_signal_audit_req(
+                    &intent.request,
+                    "arbitration",
+                    "rejected",
+                    cause,
+                    format!("gate={gate:?} reason={reason:?} detail={detail}"),
+                    None,
+                    Some(time_left_sec),
+                    now_ms,
+                );
                 // 2026-11-08 pre-release find: while a gate holds (loss
                 // breaker, capacity, …) the strategy re-emits candidates every
                 // tick and this identical INFO line ran at ~34-100 lines/s for
@@ -1669,6 +1909,16 @@ impl Core {
                 *acc.rejection_causes
                     .entry("limit.portfolioNotionalCap".into())
                     .or_default() += 1;
+                self.record_signal_audit_req(
+                    &req,
+                    "strategy_limit",
+                    "rejected",
+                    "limit.portfolioNotionalCap",
+                    reason.clone(),
+                    None,
+                    Some(time_left_sec),
+                    now_ms,
+                );
                 tracing::info!(target: "strategy", "entry rejected: strategy={name} cause=limit.portfolioNotionalCap reason={reason}");
                 continue;
             }
@@ -1691,6 +1941,16 @@ impl Core {
                     .or_default();
                 acc.limit_rejected += 1;
                 *acc.rejection_causes.entry(bucket.into()).or_default() += 1;
+                self.record_signal_audit_req(
+                    &req,
+                    "strategy_limit",
+                    "rejected",
+                    bucket,
+                    reason,
+                    None,
+                    Some(time_left_sec),
+                    now_ms,
+                );
                 continue;
             }
             // E-VA: the batch pre-check passed — HOLD this leg's virtual
@@ -1739,8 +1999,27 @@ impl Core {
             } else {
                 self.config.entry_maker_timeout_ms
             };
+            let audit_req = req.clone();
             match self.place(req, maker_timeout, now_ms) {
-                Ok((_id, status)) => {
+                Ok((order_id, status)) => {
+                    self.record_signal_audit_req(
+                        &audit_req,
+                        "placed",
+                        if status == OrderStatus::Rejected {
+                            "rejected"
+                        } else {
+                            "admitted"
+                        },
+                        if status == OrderStatus::Rejected {
+                            "venue.rejected"
+                        } else {
+                            "order.placed"
+                        },
+                        format!("orderId={order_id} status={status:?}"),
+                        Some(audit_req.size),
+                        Some(time_left_sec),
+                        now_ms,
+                    );
                     if status != OrderStatus::Rejected {
                         self.strategy_accounting
                             .entry(strategy_acc_key(&name, placed_account.as_str()))
@@ -2036,6 +2315,19 @@ impl Core {
             .size_scale_for(strategy_name)
             .min(self.spot_panic_guard.pattern_size_weight());
         if regime_scale <= Decimal::ZERO {
+            self.record_signal_audit_req(
+                req,
+                "quant_sizing",
+                "skipped",
+                "sizing.regime_zero",
+                format!(
+                    "regime_scale=0 (regime={})",
+                    self.spot_panic_guard.regime_wire_name()
+                ),
+                None,
+                Some(time_left_sec),
+                now_ms,
+            );
             return false;
         }
         let orthogonal_scale =
@@ -2050,6 +2342,16 @@ impl Core {
             Decimal::ONE
         };
         if probation_scale <= Decimal::ZERO {
+            self.record_signal_audit_req(
+                req,
+                "quant_sizing",
+                "skipped",
+                "sizing.probation_zero",
+                "lifecycle probation_scale=0 (strategy quarantined/retired)".to_string(),
+                None,
+                Some(time_left_sec),
+                now_ms,
+            );
             return false;
         }
         let early_scale =
@@ -2064,6 +2366,8 @@ impl Core {
         let mut calib_scale = Decimal::ONE;
         let mut obi_scale = Decimal::ONE;
         let mut depth_scale = Decimal::ONE;
+        let mut turbulence_scale = Decimal::ONE;
+        let mut conviction_boost = Decimal::ONE;
         let mut cap_kelly_upside = false;
         if live_quant {
             let cur_eq = self.account_total_equity(&req.account_id);
@@ -2097,16 +2401,22 @@ impl Core {
                     depth_scale = (max_safe_shares / req.size).min(Decimal::ONE);
                 }
             }
-            if let Some(obi) =
-                book_ref.and_then(|b| b.top_n_imbalance(crate::spot_panic::L2_OBI_TOP_LEVELS))
-            {
+            let obi_opt =
+                book_ref.and_then(|b| b.top_n_imbalance(crate::spot_panic::L2_OBI_TOP_LEVELS));
+            if let Some(obi) = obi_opt {
                 if obi <= crate::spot_panic::SMART_ROUTE_ADVERSE_OBI_FLOOR {
                     cap_kelly_upside = true;
                 }
                 if obi <= crate::spot_panic::SMART_ROUTE_SEVERE_OBI_FLOOR {
                     obi_scale = rust_decimal_macros::dec!(0.75);
+                } else if self.spot_panic_guard.auto_route_enabled()
+                    && obi <= rust_decimal_macros::dec!(-0.50)
+                {
+                    obi_scale = rust_decimal_macros::dec!(0.85);
+                    cap_kelly_upside = true;
                 }
             }
+            let mut raw_kelly_non_positive = false;
             if let Some(est) = self.fair_value_engine.estimate_fair_prob_for_duration(
                 &req.asset,
                 is_up,
@@ -2147,6 +2457,7 @@ impl Core {
                 kelly_scale = if strategy_name == "reversion_fade_5m_maker" {
                     Decimal::ONE
                 } else if raw_kelly <= Decimal::ZERO {
+                    raw_kelly_non_positive = true;
                     rust_decimal_macros::dec!(0.40)
                 } else {
                     raw_kelly
@@ -2268,15 +2579,108 @@ impl Core {
             if fv_cap_upside {
                 cap_kelly_upside = true;
             }
+            // Asymmetric Conviction Sizing under Smart Routing (directional non-contrarian):
+            // 1. Compress high-variance mid-band (`0.60..0.78`) and turbulent/whipsaw
+            //    regimes where realized reversal stop-losses cluster (`PF < 0.5`).
+            // 2. Amplify clean, low-turbulence, microstructure-confirmed high-probability
+            //    winners (`0.78..=0.93`) toward the operator's full `1.00x` budget ceiling
+            //    without ever exceeding `1.00x` or overriding active drawdown/correlation caps.
+            if is_smart_routed_directional && strategy_name != "reversion_fade_5m_maker" {
+                let whipsaw_flips = self.spot_panic_guard.round_whipsaw_flips(
+                    &req.asset,
+                    req.round_slot,
+                    round_dur_sec,
+                    now_ms,
+                );
+                let asset_vol_180s_bps =
+                    self.spot_panic_guard.micro_vol_180s_bps(&req.asset, now_ms);
+                let (aligned_peers, tracked_peers) = self.spot_panic_guard.cross_asset_consensus(
+                    is_up,
+                    req.round_slot,
+                    round_dur_sec,
+                    now_ms,
+                );
+                let spot_30s_aligned = self
+                    .spot_panic_guard
+                    .spot_return_bps(&req.asset, 30_000, now_ms)
+                    .is_some_and(|r| if is_up { r >= 0.0 } else { r <= 0.0 });
+
+                if whipsaw_flips >= 2 || asset_vol_180s_bps >= 30.0 {
+                    turbulence_scale = rust_decimal_macros::dec!(0.55);
+                    cap_kelly_upside = true;
+                } else if whipsaw_flips == 1 || asset_vol_180s_bps >= 22.0 {
+                    turbulence_scale = rust_decimal_macros::dec!(0.75);
+                    cap_kelly_upside = true;
+                }
+
+                // Rule L1: High-variance mid-band (`0.60..0.78`) must never receive upward
+                // Kelly leverage from lagged BS spot-vol estimates; compress notional to
+                // contain early reversal stop-loss tails.
+                if req.price >= rust_decimal_macros::dec!(0.60)
+                    && req.price < rust_decimal_macros::dec!(0.78)
+                {
+                    payoff_scale = payoff_scale.min(rust_decimal_macros::dec!(0.35));
+                    cap_kelly_upside = true;
+                }
+
+                // Tighten non-positive Kelly scale in turbulent or mid-band setups so
+                // weak setups lose less than half as much as clean high-conviction trades.
+                if raw_kelly_non_positive
+                    && (turbulence_scale < Decimal::ONE
+                        || req.price < rust_decimal_macros::dec!(0.78))
+                {
+                    kelly_scale = rust_decimal_macros::dec!(0.25);
+                }
+
+                // Rule W1: Amplify clean high-conviction winners (`0.78..=0.93`) toward
+                // full `1.00x` configured budget when all risk/drawdown/correlation/
+                // turbulence throttles are completely clean and L2/cross-asset confirm.
+                let all_risk_clean = dd_scale == Decimal::ONE
+                    && probation_scale == Decimal::ONE
+                    && calib_scale == Decimal::ONE
+                    && corr_scale == Decimal::ONE
+                    && depth_scale == Decimal::ONE
+                    && turbulence_scale == Decimal::ONE
+                    && obi_scale == Decimal::ONE
+                    && !cap_kelly_upside;
+                let microstructure_supportive = obi_opt
+                    .is_none_or(|o| o >= rust_decimal_macros::dec!(-0.10))
+                    && (tracked_peers < 2 || aligned_peers >= 1);
+                if all_risk_clean
+                    && microstructure_supportive
+                    && req.price >= rust_decimal_macros::dec!(0.78)
+                    && req.price <= crate::spot_panic::SMART_ROUTE_EARLY_HIGH_PRICE_CAP
+                {
+                    let clean_floor = if req.price <= rust_decimal_macros::dec!(0.86)
+                        || kelly_scale >= Decimal::ONE
+                    {
+                        rust_decimal_macros::dec!(0.85)
+                    } else {
+                        rust_decimal_macros::dec!(0.70)
+                    };
+                    payoff_scale = payoff_scale.max(clean_floor);
+                    let momentum_confirmed = spot_30s_aligned
+                        || obi_opt.is_some_and(|o| o >= rust_decimal_macros::dec!(0.15))
+                        || aligned_peers >= 2;
+                    if raw_kelly_non_positive && momentum_confirmed {
+                        // Do not let lagged BS spot-vol crush a clean microstructure-confirmed
+                        // high-WR breakout down to 0.15x (or deadlock small-equity accounts).
+                        kelly_scale = kelly_scale.max(rust_decimal_macros::dec!(0.85));
+                    } else if kelly_scale >= Decimal::ONE && momentum_confirmed {
+                        conviction_boost = rust_decimal_macros::dec!(1.15);
+                    }
+                }
+            }
             if cap_kelly_upside {
                 kelly_scale = kelly_scale.min(Decimal::ONE);
+                conviction_boost = Decimal::ONE;
             }
             // Preserve per-trade profit on Smart-Routed high-confidence trades
-            // (`price > 0.70`) with confirmed positive Kelly edge (`kelly_scale >= 1.0`),
-            // while keeping the mid-high variance-zone throttle intact for `<= 0.70`.
+            // (`price >= 0.78`) with confirmed positive Kelly edge (`kelly_scale >= 1.0`),
+            // while keeping the mid-high variance-zone (`< 0.78`) compressed.
             if self.spot_panic_guard.auto_route_enabled()
                 && kelly_scale >= Decimal::ONE
-                && req.price > rust_decimal_macros::dec!(0.70)
+                && req.price >= rust_decimal_macros::dec!(0.78)
             {
                 let floor = if req.price <= crate::spot_panic::SMART_ROUTE_EARLY_HIGH_PRICE_CAP {
                     rust_decimal_macros::dec!(0.75)
@@ -2295,8 +2699,9 @@ impl Core {
             * corr_scale
             * calib_scale
             * obi_scale
-            * depth_scale;
-        let combined_scale = (downside_scale * kelly_scale)
+            * depth_scale
+            * turbulence_scale;
+        let combined_scale = (downside_scale * kelly_scale * conviction_boost)
             .clamp(rust_decimal_macros::dec!(0.15), Decimal::ONE)
             .round_dp(4);
         if combined_scale != Decimal::ONE {
@@ -2327,17 +2732,57 @@ impl Core {
                 && (combined_scale <= rust_decimal_macros::dec!(0.50)
                     || (severe_risk_throttle && scaled < venue_floor / Decimal::TWO))
             {
-                tracing::info!(
-                    target: "strategy",
-                    strategy = %strategy_name,
-                    req_size = %req.size,
-                    scaled = %scaled,
-                    venue_floor = %venue_floor,
-                    dd_scale = %dd_scale,
-                    probation_scale = %probation_scale,
-                    calib_scale = %calib_scale,
-                    scale = %combined_scale,
-                    "tiered_quant_sizing_below_venue_floor: skipping order instead of overriding risk throttle back to 5-share floor"
+                if self.config.low_spec_mode || self.config.mode == Mode::Live {
+                    tracing::warn!(
+                        target: "strategy",
+                        strategy = %strategy_name,
+                        req_size = %req.size,
+                        scaled = %scaled,
+                        venue_floor = %venue_floor,
+                        dd_scale = %dd_scale,
+                        probation_scale = %probation_scale,
+                        calib_scale = %calib_scale,
+                        scale = %combined_scale,
+                        "tiered_quant_sizing_below_venue_floor: skipping order instead of overriding risk throttle back to 5-share floor"
+                    );
+                } else {
+                    tracing::info!(
+                        target: "strategy",
+                        strategy = %strategy_name,
+                        req_size = %req.size,
+                        scaled = %scaled,
+                        venue_floor = %venue_floor,
+                        dd_scale = %dd_scale,
+                        probation_scale = %probation_scale,
+                        calib_scale = %calib_scale,
+                        scale = %combined_scale,
+                        "tiered_quant_sizing_below_venue_floor: skipping order instead of overriding risk throttle back to 5-share floor"
+                    );
+                }
+                self.record_signal_audit_req(
+                    req,
+                    "quant_sizing",
+                    "skipped",
+                    "sizing.tiered_quant_below_venue_floor",
+                    format!(
+                        "req_size={} * combined_scale={} = {} < venue_floor={} (payoff={} kelly={} regime={} dd={} corr={} obi={} depth={} prob={} calib={})",
+                        req.size,
+                        combined_scale,
+                        scaled,
+                        venue_floor,
+                        payoff_scale,
+                        kelly_scale,
+                        regime_scale,
+                        dd_scale,
+                        corr_scale,
+                        obi_scale,
+                        depth_scale,
+                        probation_scale,
+                        calib_scale
+                    ),
+                    Some(scaled),
+                    Some(time_left_sec),
+                    now_ms,
                 );
                 return false;
             }
@@ -3724,6 +4169,157 @@ mod startup_warmup_tests {
                 now_ms
             ),
             "Dry Polymarket must skip orders throttled to <= 50% below the 5-share floor"
+        );
+    }
+
+    #[test]
+    fn asymmetric_conviction_sizing_amplifies_clean_winners_and_compresses_midband_and_turbulence()
+    {
+        use crate::model::{FillPolicy, Mode, OrderRequest, Side, default_account_id};
+        use rust_decimal_macros::dec;
+
+        let mut core = Core::new(CoreConfig {
+            mode: Mode::Dry,
+            dry_seed_balance: dec!(1000),
+            trade_log_path: None,
+            order_log_path: None,
+            position_log_path: None,
+            ..Default::default()
+        });
+        core.set_balance(dec!(1000));
+        core.spot_panic_guard.set_auto_route(true);
+
+        let slot = 1_700_000_100_i64;
+        let t_open = slot * 1_000;
+        let t_now = t_open + 120_000;
+
+        // Seed calm upward spot drift (+8 bps across BTC & ETH, zero whipsaw flips, low vol).
+        core.spot_panic_guard
+            .on_spot("BTC", dec!(100_000), t_open + 1_000);
+        core.spot_panic_guard
+            .on_spot("ETH", dec!(3_000), t_open + 1_000);
+        core.spot_panic_guard
+            .on_spot("BTC", dec!(100_050), t_now - 25_000);
+        core.spot_panic_guard
+            .on_spot("ETH", dec!(3_002), t_now - 25_000);
+        core.spot_panic_guard.on_spot("BTC", dec!(100_080), t_now);
+        core.spot_panic_guard.on_spot("ETH", dec!(3_003), t_now);
+        core.fair_value_engine
+            .seed_official_strike("BTC", 300, slot, dec!(100_000));
+        core.fair_value_engine
+            .on_raw_spot("BTC", dec!(100_080), t_now);
+
+        // Supportive L2 book (positive OBI, ample ask depth).
+        core.book_snapshot(
+            "tok-asym-win",
+            vec![(dec!(0.81), dec!(500))],
+            vec![(dec!(0.82), dec!(500))],
+            t_now,
+        );
+
+        // 1. Clean high-conviction winner (`0.82`, calm vol, 0 flips, aligned peers, supportive OBI)
+        //    must amplify well above the legacy 0.15-0.20x floor while strictly staying <= 1.00x.
+        let mut clean_win = OrderRequest {
+            strategy: "btc_vol_breakout_5m_taker".into(),
+            asset: "BTC".into(),
+            direction: "up".into(),
+            token_id: "tok-asym-win".into(),
+            condition_id: "cond-asym".into(),
+            side: Side::Buy,
+            price: dec!(0.82),
+            size: dec!(100),
+            mode: FillPolicy::Taker,
+            internal_key: "asym-win".into(),
+            round_slot: slot,
+            account_id: default_account_id(),
+        };
+        assert!(core.apply_tiered_quant_sizing(
+            &mut clean_win,
+            "btc_vol_breakout_5m_taker",
+            120,
+            true,
+            t_now
+        ));
+        assert!(
+            clean_win.size >= dec!(70) && clean_win.size <= dec!(100),
+            "clean high-conviction winner must size into 0.70-1.00x budget, got {}",
+            clean_win.size
+        );
+
+        // 2. Small-equity Live/Dry safety: a 6-share clean high-conviction setup must NOT deadlock
+        //    below the 5-share Polymarket floor (combined_scale > 0.50).
+        let mut small_clean = clean_win.clone();
+        small_clean.size = dec!(6);
+        assert!(
+            core.apply_tiered_quant_sizing(
+                &mut small_clean,
+                "btc_vol_breakout_5m_taker",
+                120,
+                true,
+                t_now
+            ),
+            "clean high-conviction small-equity setup must clear the 5-share floor"
+        );
+        assert_eq!(small_clean.size, dec!(5));
+
+        // 3. Toxic mid-band (`0.65`) must be compressed <= 0.35x even with positive BS Kelly.
+        core.book_snapshot(
+            "tok-asym-mid",
+            vec![(dec!(0.64), dec!(500))],
+            vec![(dec!(0.65), dec!(500))],
+            t_now,
+        );
+        let mut mid_band = OrderRequest {
+            strategy: "early_impulse_5m_taker".into(),
+            asset: "BTC".into(),
+            direction: "up".into(),
+            token_id: "tok-asym-mid".into(),
+            condition_id: "cond-asym".into(),
+            side: Side::Buy,
+            price: dec!(0.65),
+            size: dec!(100),
+            mode: FillPolicy::Taker,
+            internal_key: "asym-mid".into(),
+            round_slot: slot,
+            account_id: default_account_id(),
+        };
+        assert!(core.apply_tiered_quant_sizing(
+            &mut mid_band,
+            "early_impulse_5m_taker",
+            180,
+            true,
+            t_now
+        ));
+        assert!(
+            mid_band.size <= dec!(35),
+            "high-variance mid-band (0.65) must be compressed <= 35 shares, got {}",
+            mid_band.size
+        );
+
+        // 4. Turbulent/whipsaw setup (`>= 2` sign flips across round open) must compress size
+        //    far below the clean winner size.
+        core.spot_panic_guard
+            .on_spot("BTC", dec!(99_950), t_now + 1_000);
+        core.spot_panic_guard
+            .on_spot("BTC", dec!(100_050), t_now + 2_000);
+        core.spot_panic_guard
+            .on_spot("BTC", dec!(99_950), t_now + 3_000);
+        core.spot_panic_guard
+            .on_spot("BTC", dec!(100_080), t_now + 4_000);
+        let mut turb = clean_win.clone();
+        turb.size = dec!(100);
+        assert!(core.apply_tiered_quant_sizing(
+            &mut turb,
+            "btc_vol_breakout_5m_taker",
+            116,
+            true,
+            t_now + 4_000
+        ));
+        assert!(
+            turb.size < clean_win.size / Decimal::TWO,
+            "whipsaw-turbulent setup ({}) must be cut to less than half of clean winner ({})",
+            turb.size,
+            clean_win.size
         );
     }
 }

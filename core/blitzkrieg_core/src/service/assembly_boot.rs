@@ -90,9 +90,13 @@ impl Core {
                 .load_settings()
                 .unwrap_or_else(|e| panic!("refusing to boot: account_settings read failed ({e})"));
             let default_id = crate::model::default_account_id();
+            let lifecycle_key = crate::service::mode_scoped_setting_key(
+                crate::lifecycle_gate::LIFECYCLE_PERSISTENCE_SETTING,
+                config.mode,
+            );
             sql_has_persisted_lifecycle = settings
                 .get(default_id.as_str())
-                .and_then(|keys| keys.get(crate::lifecycle_gate::LIFECYCLE_PERSISTENCE_SETTING))
+                .and_then(|keys| keys.get(&lifecycle_key))
                 .is_some_and(|raw| {
                     serde_json::from_str::<crate::lifecycle_gate::LifecyclePersistenceState>(raw)
                         .is_ok()
@@ -1082,6 +1086,7 @@ impl Core {
             last_error: None,
             order_amend_log: crate::orderflow_obs::OrderAmendLog::default(),
             rejection_log: crate::risk::rejection_log::RejectionLog::default(),
+            signal_audit: crate::service::signal_audit::SignalAuditRing::default(),
             persist_positions_failures: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             recon_dedup: crate::position_db::ReconDedupState::default(),
             boot_replayed_journal,

@@ -375,11 +375,35 @@ impl Engine {
                 sig.account_id.clone(),
                 sig.condition_id.clone(),
             );
+            let acct_eq = self
+                .equity_by_account
+                .get(&sig.account_id)
+                .copied()
+                .unwrap_or(self.equity_usd);
             let size = if let Some(pair_decision) = pair_batch_sizes.get(&pair_key) {
                 match *pair_decision {
                     Some(pair_shares) => pair_shares,
                     None => {
                         self.size_pct_skipped += 1;
+                        let sizing =
+                            self.effective_sizing_for_account(&sig.strategy, &sig.account_id);
+                        let venue_min = self.venue_min_shares_floor(&sig.token_id);
+                        self.sizing_skips.push(EngineSizingSkip {
+                            ts_ms: now_ms,
+                            account_id: sig.account_id.clone(),
+                            strategy: sig.strategy.clone(),
+                            asset: sig.asset.clone(),
+                            direction: sig.direction.as_str().to_string(),
+                            token_id: sig.token_id.clone(),
+                            price: sig.price,
+                            requested_size: sig.shares.unwrap_or(Decimal::ZERO),
+                            time_left_sec: cand_round.time_left_sec,
+                            cause: "sizing.pair_budget_below_venue_floor".into(),
+                            detail: format!(
+                                "pair budget below venue min: equity=${acct_eq:.2} size_pct={}% max_shares={} price={} venue_min={}",
+                                sizing.size_pct, sizing.max_shares, sig.price, venue_min
+                            ),
+                        });
                         continue;
                     }
                 }
@@ -389,11 +413,11 @@ impl Engine {
                         if n < Decimal::ONE {
                             continue;
                         }
+                        let sizing =
+                            self.effective_sizing_for_account(&sig.strategy, &sig.account_id);
                         let capped = if is_force_hedge_taker {
                             n
                         } else {
-                            let sizing =
-                                self.effective_sizing_for_account(&sig.strategy, &sig.account_id);
                             let mut c = if sizing.max_shares > Decimal::ZERO {
                                 n.min(sizing.max_shares)
                             } else {
@@ -413,6 +437,25 @@ impl Engine {
                                 );
                                 if ticket <= Decimal::ZERO {
                                     self.size_pct_skipped += 1;
+                                    let venue_min = self.venue_min_shares_floor(&sig.token_id);
+                                    let budget_usd =
+                                        acct_eq * sizing.size_pct / Decimal::ONE_HUNDRED;
+                                    self.sizing_skips.push(EngineSizingSkip {
+                                        ts_ms: now_ms,
+                                        account_id: sig.account_id.clone(),
+                                        strategy: sig.strategy.clone(),
+                                        asset: sig.asset.clone(),
+                                        direction: sig.direction.as_str().to_string(),
+                                        token_id: sig.token_id.clone(),
+                                        price: sig.price,
+                                        requested_size: n,
+                                        time_left_sec: cand_round.time_left_sec,
+                                        cause: "sizing.equity_below_venue_floor".into(),
+                                        detail: format!(
+                                            "equity=${acct_eq:.2} * size_pct={}% = budget ${budget_usd:.2} at price={} -> 0 shares (< venue_min={} or < 1 share, max_shares={})",
+                                            sizing.size_pct, sig.price, venue_min, sizing.max_shares
+                                        ),
+                                    });
                                     continue;
                                 }
                                 c = c.min(ticket);
@@ -422,6 +465,22 @@ impl Engine {
                         let venue_min = self.venue_min_shares_floor(&sig.token_id);
                         if venue_min > Decimal::ZERO && capped < venue_min {
                             self.size_pct_skipped += 1;
+                            self.sizing_skips.push(EngineSizingSkip {
+                                ts_ms: now_ms,
+                                account_id: sig.account_id.clone(),
+                                strategy: sig.strategy.clone(),
+                                asset: sig.asset.clone(),
+                                direction: sig.direction.as_str().to_string(),
+                                token_id: sig.token_id.clone(),
+                                price: sig.price,
+                                requested_size: n,
+                                time_left_sec: cand_round.time_left_sec,
+                                cause: "sizing.shares_below_venue_floor".into(),
+                                detail: format!(
+                                    "capped shares {capped} < venue_min={venue_min} (requested={n}, equity=${acct_eq:.2}, size_pct={}%, max_shares={})",
+                                    sizing.size_pct, sizing.max_shares
+                                ),
+                            });
                             continue;
                         }
                         capped
@@ -436,6 +495,26 @@ impl Engine {
                             &sig.account_id,
                         ) else {
                             self.size_pct_skipped += 1;
+                            let sizing =
+                                self.effective_sizing_for_account(&sig.strategy, &sig.account_id);
+                            let venue_min = self.venue_min_shares_floor(&sig.token_id);
+                            let budget_usd = acct_eq * sizing.size_pct / Decimal::ONE_HUNDRED;
+                            self.sizing_skips.push(EngineSizingSkip {
+                                ts_ms: now_ms,
+                                account_id: sig.account_id.clone(),
+                                strategy: sig.strategy.clone(),
+                                asset: sig.asset.clone(),
+                                direction: sig.direction.as_str().to_string(),
+                                token_id: sig.token_id.clone(),
+                                price: sig.price,
+                                requested_size: Decimal::ZERO,
+                                time_left_sec: cand_round.time_left_sec,
+                                cause: "sizing.equity_below_venue_floor".into(),
+                                detail: format!(
+                                    "entry_token_ticket=None: equity=${acct_eq:.2} size_pct={}% (budget ${budget_usd:.2}) size_usd=${:.2} max_shares={} price={} venue_min={}",
+                                    sizing.size_pct, sizing.size_usd, sizing.max_shares, sig.price, venue_min
+                                ),
+                            });
                             continue;
                         };
                         size
@@ -464,13 +543,31 @@ impl Engine {
             } else {
                 crate::model::FillPolicy::MakerThenTaker
             };
-            // Directional crossing taker signals quote at `best_ask`; submit
-            // directly as a capped Taker (signal price + 2c, max 0.99) to avoid
-            // a guaranteed post-only WouldCross round-trip while bounding entry
-            // slippage on thin books.
+            // Directional crossing taker signals submit directly as a capped
+            // Taker to avoid a guaranteed post-only WouldCross round-trip while
+            // staying inside the 2c entry slippage guardrail. When the strategy
+            // already quoted strictly above the live best ask (e.g. Lua
+            // `marketable_taker_px` adds +1c), keep its quote capped at
+            // `best_ask + 2c` instead of double-stacking +2c on top (+3c would
+            // violate `DEFAULT_MAX_SLIPPAGE_TOLERANCE = 0.02`).
             let order_price = if direct_crossing_taker {
-                (sig.price + rust_decimal::Decimal::new(2, 2))
-                    .min(rust_decimal::Decimal::new(99, 2))
+                let bump = rust_decimal::Decimal::new(2, 2);
+                let ceiling = rust_decimal::Decimal::new(99, 2);
+                let live_ask = self.books.get(&sig.token_id).and_then(|b| {
+                    let ba = b.best_ask();
+                    (ba > Decimal::ZERO && ba < Decimal::ONE).then_some(ba)
+                });
+                match live_ask {
+                    Some(ba) => {
+                        let ask_cap = (ba + bump).min(ceiling);
+                        if sig.price > ba {
+                            sig.price.min(ask_cap)
+                        } else {
+                            (sig.price + bump).min(ask_cap)
+                        }
+                    }
+                    None => (sig.price + bump).min(ceiling),
+                }
             } else {
                 sig.price
             };
