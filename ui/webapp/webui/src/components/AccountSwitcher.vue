@@ -14,13 +14,14 @@
  * presence fact `credentialsLoaded` — there is no field in the wire to leak
  * and this component would not render one if there were.
  */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { Wallet, ChevronDown, Check, RefreshCw, Link2, Plus, Trash2, Timer } from 'lucide-vue-next'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
+import { Wallet, ChevronDown, Check, RefreshCw, Link2, Plus, Trash2, Timer, Coins } from 'lucide-vue-next'
 import { api } from '../api/client'
 import { money } from '../lib/format'
 import { isOrdinaryStrategy } from '../lib/strategy-modes'
 import { usePanelStore, type PanelAccountRow } from '../stores/panel'
 import AddAccountDialog from './AddAccountDialog.vue'
+import TradingAssetsDialog from './TradingAssetsDialog.vue'
 import ConfirmWordDialog from './ui/confirm/ConfirmWordDialog.vue'
 import Button from './ui/button/Button.vue'
 
@@ -440,12 +441,42 @@ async function saveRounds(a: AccountRow): Promise<void> {
   }
 }
 
+// ── 账户交易币对白名单（复用 TradingAssetsDialog，持久化 SQLite）──────────────
+// undefined = 老内核缺字段，降级只读提示；点击「交易币对」按钮弹出设置框。
+const assetsDialogOpen = shallowRef(false)
+const assetsDialogTarget = shallowRef<AccountRow | null>(null)
+const assetsMsg = shallowRef<string | null>(null)
+
+const assetsUnsupported = (a: AccountRow): boolean => a.assets === undefined
+
+const switcherExtraAssets = computed<string[]>(() =>
+  (store.snapshot?.round?.prices ?? [])
+    .map((p) => (p.asset ?? '').trim().toUpperCase())
+    .filter(Boolean),
+)
+
+function openAssetsDialog(a: AccountRow): void {
+  if (assetsUnsupported(a)) return
+  assetsMsg.value = null
+  assetsDialogTarget.value = a
+  assetsDialogOpen.value = true
+}
+
+async function onAssetsSaved(assets: string[]): Promise<void> {
+  const id = assetsDialogTarget.value?.id ?? ''
+  assetsMsg.value = id ? `账户 ${id} 已保存交易币对：${assets.join('、')}。` : null
+  await refresh()
+  store.refresh()
+  setTimeout(() => { assetsMsg.value = null }, 6000)
+}
+
 const root = ref<HTMLElement | null>(null)
 function onOutside(e: MouseEvent): void {
+  if (assetsDialogOpen.value) return
   if (open.value && root.value && !root.value.contains(e.target as Node)) open.value = false
 }
 function onKey(e: KeyboardEvent): void {
-  if (e.key === 'Escape') open.value = false
+  if (e.key === 'Escape' && !assetsDialogOpen.value) open.value = false
 }
 onMounted(() => {
   document.addEventListener('click', onOutside)
@@ -645,6 +676,29 @@ onBeforeUnmount(() => {
             <span v-if="roundsErr" class="mt-1 block text-[10.5px] text-down">{{ roundsErr }}</span>
             <span v-else-if="roundsMsg" class="mt-1 block text-[10.5px] text-up">{{ roundsMsg }}</span>
           </span>
+          <!-- 交易币对白名单行（点击弹出复用组件 TradingAssetsDialog） -->
+          <span class="mt-1 flex items-center gap-1.5 text-[11px]">
+            <Coins class="size-3 shrink-0 text-faint-fg" />
+            <span
+              v-if="assetsUnsupported(a)"
+              class="min-w-0 flex-1 truncate text-faint-fg"
+              title="当前内核不支持按账户配置交易币对"
+            >当前内核不支持币对集</span>
+            <template v-else>
+              <span
+                class="min-w-0 flex-1 truncate"
+                :class="a.assets && a.assets.length ? 'text-fg' : 'text-faint-fg'"
+                :title="a.assets && a.assets.length ? `只交易 ${a.assets.join('、')}` : '未选择币对（不发现、不交易）'"
+              >{{ a.assets && a.assets.length ? a.assets.join('、') : '未选择币对' }}</span>
+              <button
+                type="button"
+                class="shrink-0 rounded border border-line bg-panel-2 px-1.5 py-0.5 text-[10.5px] font-medium text-fg transition-colors hover:border-line-strong hover:bg-panel-solid"
+                title="弹窗配置该账户的交易币对"
+                @click.stop="openAssetsDialog(a)"
+              >交易币对</button>
+            </template>
+          </span>
+          <span v-if="assetsMsg && assetsDialogTarget?.id === a.id" class="mt-0.5 block text-[10.5px] text-up">{{ assetsMsg }}</span>
           <span v-if="tradingErr" class="mt-0.5 block text-[10.5px] text-down">{{ tradingErr }}</span>
           <span v-else-if="tradingMsg" class="mt-0.5 block text-[10.5px] text-up">{{ tradingMsg }}</span>
           <span v-if="freezeErr" class="mt-0.5 block text-[10.5px] text-down">{{ freezeErr }}</span>
@@ -671,6 +725,15 @@ onBeforeUnmount(() => {
       :venues="registeredVenues"
       @created="onCreated"
     />
+    <TradingAssetsDialog
+      v-if="assetsDialogTarget"
+      v-model:open="assetsDialogOpen"
+      :account-id="assetsDialogTarget.id"
+      :account-label="assetsDialogTarget.name || assetsDialogTarget.id"
+      :selected-assets="assetsDialogTarget.assets ?? []"
+      :extra-assets="switcherExtraAssets"
+      @saved="onAssetsSaved"
+    />
     <ConfirmWordDialog
       v-model:open="removeOpen"
       :word="removeTarget?.id ?? ''"
@@ -691,7 +754,7 @@ onBeforeUnmount(() => {
       title="停止交易"
       :lines="[
         `账户 ${tradingConfirmTarget?.id ?? ''} 将停止开仓——已有的挂单与持仓继续由策略管理到平完（关 = 拒开仓、放平仓）。`,
-        '恢复交易随时可点同一开关；开关状态持久化进内核的 SQLite 存储，重启后保持。',
+        '恢复交易随时可点同一开关；开关状态由内核持久化保存，重启后保持。',
       ]"
       action-label="确认停止"
       :busy="tradingConfirmBusy"

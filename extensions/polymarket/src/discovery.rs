@@ -141,6 +141,27 @@ fn order_families_live_first(families: &[i64], plan: &DataFamilyPlan) -> Vec<i64
     }
 }
 
+/// Resolve the live asset list for this discovery tick from the host's
+/// parameter-driven `discovery_assets` query. A host that answers (`Some`) is
+/// authoritative even when the list is empty ("nothing selected" — SQL is the
+/// single source); only a host that does not implement the query (`None`)
+/// falls back to the boot-time `DiscoveryConfig::assets`.
+/// Normalizes uppercase and deduplicates in order (zero hardcoded tickers).
+fn resolve_active_assets(host_assets: Option<Vec<String>>, fallback: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let source: &[String] = match host_assets.as_deref() {
+        Some(list) => list,
+        None => fallback,
+    };
+    for raw in source {
+        let upper = raw.trim().to_ascii_uppercase();
+        if !upper.is_empty() && !out.iter().any(|existing| existing == &upper) {
+            out.push(upper);
+        }
+    }
+    out
+}
+
 /// Spawn the discovery loop. `assets` are e.g. ["BTC","ETH"]; `families` is
 /// the declared round-family table in seconds (the plugin's
 /// `supported_round_secs` — e.g. [300, 900, 3600, 86400]). Returns
@@ -207,6 +228,7 @@ pub fn spawn(
             std::collections::HashSet::new();
         let mut last_placeholder_fetch_ms: HashMap<i64, i64> = HashMap::new();
         let mut last_window_end_ms: HashMap<i64, i64> = HashMap::new();
+        let mut last_assets: Vec<String> = resolve_active_assets(None, &assets);
         let mut tick = tokio::time::interval(Duration::from_secs(poll_sec.max(3)));
         loop {
             tick.tick().await;
@@ -214,6 +236,20 @@ pub fn spawn(
             let now_sec = now / 1000;
             let plan = host.data_family_plan("polymarket").await;
             if matches!(plan, DataFamilyPlan::Silent) {
+                host.subscribe_tokens("polymarket", Vec::new()).await;
+                continue;
+            }
+            let active_assets =
+                resolve_active_assets(host.discovery_assets("polymarket").await, &assets);
+            if active_assets != last_assets {
+                eprintln!(
+                    "polymarket-extension: discovery assets updated: [{}]",
+                    active_assets.join(", ")
+                );
+                last_assets = active_assets.clone();
+                silent_family_warned.clear();
+            }
+            if active_assets.is_empty() {
                 host.subscribe_tokens("polymarket", Vec::new()).await;
                 continue;
             }
@@ -267,7 +303,7 @@ pub fn spawn(
                 let mut markets: Vec<MarketDescriptor> = Vec::new();
                 let gamma_url = crate::nex::resolve_endpoints().gamma_url;
                 let mut join_set = tokio::task::JoinSet::new();
-                for (idx, asset) in assets.iter().enumerate() {
+                for (idx, asset) in active_assets.iter().enumerate() {
                     let Some(slug) = slug_for(asset, *fam, now_sec) else {
                         continue;
                     };
@@ -421,7 +457,7 @@ pub fn spawn(
                              round's books will not be subscribed and the book \
                              will appear frozen. Check Gamma slug routing for \
                              assets {assets:?}.",
-                            assets = assets
+                            assets = active_assets
                                 .iter()
                                 .map(|a| a.as_str())
                                 .collect::<Vec<_>>()
@@ -437,7 +473,7 @@ pub fn spawn(
                 // which is a configuration fact, not a late listing).
                 let found: std::collections::HashSet<&str> =
                     markets.iter().map(|m| m.asset.as_str()).collect();
-                let missing: Vec<&String> = assets
+                let missing: Vec<&String> = active_assets
                     .iter()
                     .filter(|a| {
                         !found.contains(a.to_uppercase().as_str())
@@ -680,5 +716,19 @@ mod tests {
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].asset, "BTC");
         assert_eq!(merged[0].up_token_id, "new-btc-up");
+    }
+
+    #[test]
+    fn resolve_active_assets_prefers_host_and_falls_back_cleanly() {
+        let fallback = vec!["btc".to_string(), "eth".to_string()];
+        assert_eq!(resolve_active_assets(None, &fallback), vec!["BTC", "ETH"]);
+        assert!(resolve_active_assets(Some(Vec::new()), &fallback).is_empty());
+        assert_eq!(
+            resolve_active_assets(
+                Some(vec!["sol".into(), "XRP".into(), "SOL".into(), " ".into()]),
+                &fallback
+            ),
+            vec!["SOL", "XRP"]
+        );
     }
 }

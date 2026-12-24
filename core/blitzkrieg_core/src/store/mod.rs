@@ -13,10 +13,17 @@
 //! in-process tests) — the same honest refusal the writers gave when their
 //! path pair was `None`, now decided once at assembly instead of per call.
 
+pub(crate) mod audit_journal;
+pub(crate) mod blueprint_files;
 pub mod episode_sink;
+pub mod file_io;
 pub(crate) mod hedge_config;
+pub(crate) mod ledger_files;
+pub(crate) mod settlement_journal;
+pub(crate) mod shadow_files;
 pub(crate) mod slow_mm_config;
 mod sqlite;
+pub(crate) mod state_files;
 
 pub use sqlite::{DEFAULTS_ACCOUNT_ID, SqliteStore};
 pub(crate) use sqlite::{clear_account_opening_equity, mark_fallback_trades_reconciled};

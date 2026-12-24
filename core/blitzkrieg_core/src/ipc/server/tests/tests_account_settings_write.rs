@@ -65,6 +65,7 @@ fn two_account_book(now: i64) -> crate::account::AccountLedgers {
                 trading_enabled: true,
                 strategies: Vec::new(),
                 rounds: Vec::new(),
+                assets: Vec::new(),
                 opening_equity: None,
                 updated_at_ms: now,
             },
@@ -78,6 +79,7 @@ fn two_account_book(now: i64) -> crate::account::AccountLedgers {
                 trading_enabled: true,
                 strategies: Vec::new(),
                 rounds: Vec::new(),
+                assets: Vec::new(),
                 opening_equity: None,
                 updated_at_ms: now,
             },
@@ -493,7 +495,10 @@ async fn execution_policy_set_writes_the_per_account_suffix_keys_and_the_reload_
         "the global default is untouched"
     );
     assert!(
-        !rows.contains_key("default"),
+        !rows
+            .get("default")
+            .map(|d| d.keys().any(|k| k.starts_with("POLICY_")))
+            .unwrap_or(false),
         "the default account's section is untouched"
     );
 
@@ -531,5 +536,313 @@ async fn execution_policy_set_writes_the_per_account_suffix_keys_and_the_reload_
             .unwrap_or(false),
         "the reset swept paper's section"
     );
+    let _ = std::fs::remove_dir_all(env_path.parent().unwrap());
+}
+
+// ── 5. account.assets.set 持久化 SQLite + 开仓准入拦截 + 持仓收窄保护 ──
+
+/// `account.assets.set` persists the per-account trading asset whitelist
+/// (`account_settings.trading_assets`), normalizes case/dedupes, exposes it
+/// via `account.list`, overlays it on fresh boot, enforces admission refusal
+/// for unsubscribed assets (exempting close intents), and refuses narrowing
+/// away an asset with an open position.
+#[tokio::test]
+async fn account_assets_set_persists_to_sqlite_enforces_admission_and_guards_open_positions() {
+    let (accounts_path, env_path) = scratch_env(
+        "assets-sql",
+        "ACCOUNT_LIST=default,paper\nACCOUNT_DEFAULT_NAME=\"main\"\nACCOUNT_PAPER_NAME=\"paper\"\n",
+    );
+    let db_path = env_path.parent().unwrap().join("store.sqlite");
+    let core = Arc::new(AsyncMutex::new(Core::with_account_book(
+        CoreConfig {
+            accounts_config_path: Some(accounts_path.to_string_lossy().into_owned()),
+            db_path: Some(db_path.clone()),
+            trade_log_path: None,
+            order_log_path: None,
+            position_log_path: None,
+            ..Default::default()
+        },
+        two_account_book(now_ms()),
+    )));
+    let registry = crate::market::registry::MarketPluginRegistry::new();
+    let peer = PeerAuth::SameUid { uid: own_uid() };
+
+    // 1. Set assets on `paper` with mixed case & duplicates → normalized ["BTC", "ETH"].
+    let reply = rpc(
+        &core,
+        &registry,
+        &peer,
+        r#"{"jsonrpc":"2.0","id":1,"method":"account.assets.set","params":{"accountId":"paper","assets":["btc","ETH","btc"],"reason":"panel assets card"}}"#.to_string(),
+    )
+    .await;
+    assert!(
+        reply.get("error").is_none(),
+        "assets.set must land: {reply}"
+    );
+    assert_eq!(reply["result"]["accountId"], serde_json::json!("paper"));
+    assert_eq!(reply["result"]["assets"], serde_json::json!(["BTC", "ETH"]));
+    assert_eq!(reply["result"]["persisted"], serde_json::json!(true));
+
+    // 2. Visible in `account.list` and isolated from `default`.
+    let list = rpc(
+        &core,
+        &registry,
+        &peer,
+        r#"{"jsonrpc":"2.0","id":2,"method":"account.list","params":{}}"#.to_string(),
+    )
+    .await;
+    let views = list["result"]["accounts"].as_array().expect("views");
+    let paper_view = views.iter().find(|a| a["id"] == "paper").expect("paper");
+    let default_view = views
+        .iter()
+        .find(|a| a["id"] == "default")
+        .expect("default");
+    assert_eq!(paper_view["assets"], serde_json::json!(["BTC", "ETH"]));
+    assert_eq!(
+        default_view["assets"],
+        serde_json::json!(["BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE"])
+    );
+
+    // 2b. Narrowing `default` as well proves `effective_spot_assets()` follows
+    //     active accounts' SQLite selections dynamically with no hardcoded pairs.
+    let reply_default = rpc(
+        &core,
+        &registry,
+        &peer,
+        r#"{"jsonrpc":"2.0","id":20,"method":"account.assets.set","params":{"accountId":"default","assets":["BTC","SOL"],"reason":"narrow default"}}"#.to_string(),
+    )
+    .await;
+    assert!(
+        reply_default.get("error").is_none(),
+        "default assets.set must land: {reply_default}"
+    );
+    {
+        let c = core.lock().await;
+        let spot = c.effective_spot_assets();
+        assert_eq!(
+            spot,
+            vec!["BTC".to_string(), "SOL".to_string(), "ETH".to_string()],
+            "effective_spot_assets must equal the union of accounts' SQLite trading_assets"
+        );
+    }
+
+    // 3. Persisted in SQLite `account_settings.trading_assets`.
+    let rows = account_settings_rows(&db_path);
+    assert_eq!(
+        rows.get("paper")
+            .and_then(|m| m.get(crate::risk::account_store::TRADING_ASSETS_SETTING))
+            .map(String::as_str),
+        Some("[\"BTC\",\"ETH\"]"),
+        "trading_assets must persist in SQLite: {rows:?}"
+    );
+
+    // 4. Fresh boot from the same SQLite overlays `paper.assets == ["BTC", "ETH"]`.
+    {
+        let rebooted = Core::with_account_book(
+            CoreConfig {
+                accounts_config_path: Some(accounts_path.to_string_lossy().into_owned()),
+                db_path: Some(db_path.clone()),
+                trade_log_path: None,
+                order_log_path: None,
+                position_log_path: None,
+                ..Default::default()
+            },
+            two_account_book(now_ms()),
+        );
+        let paper = rebooted
+            .accounts()
+            .account(&AccountId::from("paper"))
+            .expect("paper after reboot");
+        assert_eq!(
+            paper.assets,
+            vec!["BTC".to_string(), "ETH".to_string()],
+            "boot overlay must restore persisted trading_assets"
+        );
+    }
+
+    // 5. Admission gate refuses unsubscribed asset (`SOL`) on `paper` for entry.
+    {
+        let mut c = core.lock().await;
+        let now = now_ms();
+        let sol_err = c
+            .place(
+                crate::model::OrderRequest {
+                    token_id: "tok-SOL-up".into(),
+                    condition_id: "cond-SOL".into(),
+                    side: crate::model::Side::Buy,
+                    mode: crate::model::FillPolicy::Maker,
+                    price: rust_decimal_macros::dec!(0.50),
+                    size: rust_decimal_macros::dec!(5),
+                    internal_key: "entry:test_strat:SOL:up:1".into(),
+                    strategy: "test_strat".into(),
+                    asset: "SOL".into(),
+                    direction: "up".into(),
+                    round_slot: 1,
+                    account_id: AccountId::from("paper"),
+                },
+                0,
+                now,
+            )
+            .expect_err("SOL must be refused for paper when whitelist is [BTC, ETH]");
+        assert_eq!(
+            sol_err.code,
+            crate::model::CoreErrorCode::AccountLimit,
+            "refusal must carry AccountLimit: {sol_err:?}"
+        );
+        assert!(
+            sol_err.message.contains("unsubscribed trading asset"),
+            "refusal must explain trading_assets whitelist: {}",
+            sol_err.message
+        );
+        // Open a BTC position on `paper` so narrowing away BTC must be refused.
+        c.positions_mut().open(
+            crate::position::OpenParams {
+                strategy: "test_strat".into(),
+                asset: "BTC".into(),
+                direction: crate::model::SignalDirection::Up,
+                token_id: "tok-btc-up".into(),
+                condition_id: "cond-btc".into(),
+                account_id: AccountId::from("paper"),
+                venue: String::new(),
+                partner_token_id: String::new(),
+                entry_price: rust_decimal_macros::dec!(0.50),
+                expires_at_ms: now + 60_000,
+                was_maker: true,
+                target_exit_price: None,
+                round_duration_sec: 900,
+                round_slot: 1,
+            },
+            now,
+        );
+    }
+
+    // 6. Narrowing away `BTC` while `paper` has an open BTC position is refused.
+    let narrow_err = rpc(
+        &core,
+        &registry,
+        &peer,
+        r#"{"jsonrpc":"2.0","id":3,"method":"account.assets.set","params":{"accountId":"paper","assets":["ETH"]}}"#.to_string(),
+    )
+    .await;
+    assert_eq!(
+        narrow_err["error"]["data"]["coreCode"],
+        serde_json::json!("INVALID_PARAMS"),
+        "removing an asset with open positions must be refused: {narrow_err}"
+    );
+
+    // 7. Clearing to `[]` is refused: SQLite trading_assets is the single source
+    // of the discovery & trading universe and requires at least one selected asset.
+    let clear_err = rpc(
+        &core,
+        &registry,
+        &peer,
+        r#"{"jsonrpc":"2.0","id":4,"method":"account.assets.set","params":{"accountId":"paper","assets":[]}}"#.to_string(),
+    )
+    .await;
+    assert_eq!(
+        clear_err["error"]["data"]["coreCode"],
+        serde_json::json!("INVALID_PARAMS"),
+        "empty trading assets must be refused: {clear_err}"
+    );
+    assert!(
+        clear_err["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("at least one trading asset"),
+        "refusal must explain non-empty requirement: {clear_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(env_path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn account_runtime_settings_persist_per_account_and_overlay_on_reboot() {
+    let (accounts_path, env_path) = scratch_env(
+        "runtime-settings",
+        "ACCOUNT_LIST=default,paper\nACCOUNT_DEFAULT_NAME=\"main\"\nACCOUNT_PAPER_NAME=\"paper\"\n",
+    );
+    let db_path = env_path.parent().unwrap().join("store.sqlite");
+    let core = Arc::new(AsyncMutex::new(Core::with_account_book(
+        CoreConfig {
+            accounts_config_path: Some(accounts_path.to_string_lossy().into_owned()),
+            db_path: Some(db_path.clone()),
+            trade_log_path: None,
+            order_log_path: None,
+            position_log_path: None,
+            ..Default::default()
+        },
+        two_account_book(now_ms()),
+    )));
+    let registry = crate::market::registry::MarketPluginRegistry::new();
+    let peer = PeerAuth::SameUid { uid: own_uid() };
+
+    let reply = rpc(
+        &core,
+        &registry,
+        &peer,
+        r#"{"jsonrpc":"2.0","id":1,"method":"account.runtime_settings.set","params":{"accountId":"paper","maxSlippageTolerance":"0.03","closeOnly":true,"entryMakerTimeoutMs":7500,"maxOrderbookStaleMs":12000,"reconcileIntervalSecs":180,"reconcileDriftPct":"0.02","reconcileDriftUsd":"10","reason":"test"}}"#.to_string(),
+    )
+    .await;
+    assert!(reply.get("error").is_none(), "set must succeed: {reply}");
+    assert_eq!(reply["result"]["persisted"], serde_json::json!(true));
+    assert_eq!(
+        reply["result"]["settings"]["maxSlippageTolerance"],
+        serde_json::json!(0.03)
+    );
+    assert_eq!(
+        reply["result"]["settings"]["closeOnly"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        reply["result"]["settings"]["entryMakerTimeoutMs"],
+        serde_json::json!(7500)
+    );
+
+    let def = rpc(
+        &core,
+        &registry,
+        &peer,
+        r#"{"jsonrpc":"2.0","id":2,"method":"account.runtime_settings.get","params":{"accountId":"default"}}"#.to_string(),
+    )
+    .await;
+    assert!(
+        def.get("error").is_none(),
+        "get default must succeed: {def}"
+    );
+    assert_eq!(def["result"]["closeOnly"], serde_json::json!(false));
+
+    let bad = rpc(
+        &core,
+        &registry,
+        &peer,
+        r#"{"jsonrpc":"2.0","id":3,"method":"account.runtime_settings.set","params":{"accountId":"paper","maxSlippageTolerance":"1.5"}}"#.to_string(),
+    )
+    .await;
+    assert_eq!(
+        bad["error"]["data"]["coreCode"],
+        serde_json::json!("INVALID_PARAMS"),
+        "invalid slippage must fail closed: {bad}"
+    );
+
+    drop(core);
+    let rebooted = Core::with_account_book(
+        CoreConfig {
+            accounts_config_path: Some(accounts_path.to_string_lossy().into_owned()),
+            db_path: Some(db_path.clone()),
+            trade_log_path: None,
+            order_log_path: None,
+            position_log_path: None,
+            ..Default::default()
+        },
+        two_account_book(now_ms()),
+    );
+    let view = rebooted.account_runtime_settings_view("paper");
+    assert_eq!(view.max_slippage_tolerance, rust_decimal_macros::dec!(0.03));
+    assert!(view.close_only);
+    assert_eq!(view.entry_maker_timeout_ms, 7500);
+    assert_eq!(view.max_orderbook_stale_ms, 12000);
+    assert_eq!(view.reconcile_interval_secs, 180);
+    assert_eq!(view.reconcile_drift_pct, rust_decimal_macros::dec!(0.02));
+    assert_eq!(view.reconcile_drift_usd, rust_decimal_macros::dec!(10));
     let _ = std::fs::remove_dir_all(env_path.parent().unwrap());
 }

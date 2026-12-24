@@ -629,6 +629,93 @@ pub(crate) async fn handle_account(
             })
             .await
         }
+        method::ACCOUNT_ASSETS_SET => {
+            typed(params, |p: AccountAssetsSetParams| {
+                let core = core.clone();
+                async move {
+                    let actor = match peer {
+                        PeerAuth::SameUid { uid } => format!("uid:{uid}"),
+                        _ => "uid:unknown".to_string(),
+                    };
+                    let id = AccountId::from(p.account_id.as_str());
+                    let mut normalized: Vec<String> = Vec::with_capacity(p.assets.len());
+                    for raw in &p.assets {
+                        let upper = raw.trim().to_ascii_uppercase();
+                        if upper.is_empty() {
+                            return Err(CoreError::new(
+                                CoreErrorCode::InvalidParams,
+                                "account.assets.set: empty asset symbol is not allowed".to_string(),
+                            ));
+                        }
+                        if !normalized.contains(&upper) {
+                            normalized.push(upper);
+                        }
+                    }
+                    if normalized.is_empty() {
+                        return Err(CoreError::new(
+                            CoreErrorCode::InvalidParams,
+                            "account.assets.set: at least one trading asset must be selected \
+                             (SQL is the only source of the trading universe)"
+                                .to_string(),
+                        ));
+                    }
+                    let mut c = core.lock().await;
+                    let old_assets: Vec<String> = c
+                        .accounts()
+                        .account(&id)
+                        .map(|a| a.assets.clone())
+                        .ok_or_else(|| c.accounts().require(&id).unwrap_err())?;
+                    // Narrowing guard: never drop an asset the account holds.
+                    {
+                        let blocking: Vec<String> = c
+                            .positions()
+                            .open_positions()
+                            .iter()
+                            .filter(|pos| pos.account_id == id)
+                            .filter(|pos| {
+                                let pos_asset = pos.asset.trim().to_ascii_uppercase();
+                                !pos_asset.is_empty()
+                                    && !normalized.iter().any(|a| a == &pos_asset)
+                                    && (old_assets.is_empty()
+                                        || old_assets.iter().any(|a| a.eq_ignore_ascii_case(&pos_asset)))
+                            })
+                            .map(|pos| format!("{}({})", pos.id, pos.asset))
+                            .collect();
+                        if !blocking.is_empty() {
+                            return Err(CoreError::new(
+                                CoreErrorCode::InvalidParams,
+                                format!(
+                                    "account.assets.set: narrowing trading assets to {normalized:?} is refused — \
+                                     the account holds {} open position(s) ({}) outside the new asset set; \
+                                     flatten them before removing those assets",
+                                    blocking.len(),
+                                    blocking.join(", ")
+                                ),
+                            ));
+                        }
+                    }
+                    let _ = c.cancel_all_live_orders_for_account(id.as_str(), now_ms());
+                    let saved = c.set_account_assets_persisting(
+                        &id,
+                        normalized,
+                        &actor,
+                        p.reason.as_deref().unwrap_or(""),
+                        now_ms(),
+                    )?;
+                    Ok(serde_json::to_value(AccountAssetsSetResult {
+                        account_id: id.as_str().to_string(),
+                        assets: saved,
+                        persisted: true,
+                        at_ms: now_ms(),
+                        actor,
+                        reason: p.reason,
+                        note: ACCOUNT_ASSETS_SET_NOTE,
+                    })
+                    .unwrap_or(Value::Null))
+                }
+            })
+            .await
+        }
         method::ACCOUNT_TRADING_SET => {
             typed(params, |p: AccountTradingSetParams| {
                 let core = core.clone();
@@ -973,6 +1060,44 @@ pub(crate) async fn handle_account(
                         })
                         .unwrap_or(Value::Null),
                     )
+                }
+            })
+            .await
+        }
+        method::ACCOUNT_RUNTIME_SETTINGS_GET => {
+            let p: AccountRuntimeSettingsGetParams = serde_json::from_value(params)
+                .unwrap_or(AccountRuntimeSettingsGetParams { account_id: None });
+            let c = core.lock().await;
+            let id = match p.account_id.as_deref() {
+                Some(id) if !id.trim().is_empty() => AccountId::from(id.trim()),
+                _ => effective_default_account(session, c.accounts()),
+            };
+            if let Err(e) = c.accounts().require(&id) {
+                return Err(client_err(e));
+            }
+            let view = c.account_runtime_settings_view(id.as_str());
+            Ok(serde_json::to_value(view).unwrap_or(Value::Null))
+        }
+        method::ACCOUNT_RUNTIME_SETTINGS_SET => {
+            typed(params, |p: AccountRuntimeSettingsSetParams| {
+                let core = core.clone();
+                async move {
+                    let actor = match peer {
+                        PeerAuth::SameUid { uid } => format!("uid:{uid}"),
+                        _ => "uid:unknown".to_string(),
+                    };
+                    let mut c = core.lock().await;
+                    let id = match p.account_id.as_deref() {
+                        Some(id) if !id.trim().is_empty() => AccountId::from(id.trim()),
+                        _ => effective_default_account(session, c.accounts()),
+                    };
+                    let result = c.set_account_runtime_settings_persisting(
+                        id.as_str(),
+                        &p,
+                        &actor,
+                        now_ms(),
+                    )?;
+                    Ok(serde_json::to_value(result).unwrap_or(Value::Null))
                 }
             })
             .await

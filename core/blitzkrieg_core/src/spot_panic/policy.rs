@@ -16,7 +16,11 @@ pub const HIGH_VOL_WEIGHT_CAP: Decimal = dec!(0.60);
 
 /// Strategies permanently suppressed across every pattern due to persistent
 /// negative EV across live clean attribution and 30-day blind walk-forward.
-pub const EXCLUDED_NEGATIVE_EV_STRATEGIES: &[&str] = &["mined_passive_panic_vacuum"];
+pub const EXCLUDED_NEGATIVE_EV_STRATEGIES: &[&str] = &[
+    "obi_velocity_5m_passive_maker",
+    "volatile_obi_reversion_5m_maker",
+    "sol_xrp_conviction_drift",
+];
 
 /// Static policy row for one [`MarketPattern`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,7 +46,9 @@ pub const PATTERN_POLICY: &[PatternPolicySpec] = &[
         blocked_strategies: &[
             "vol_squeeze_5m_maker",
             "elevated_range_expand_maker",
-            "mined_passive_panic_vacuum",
+            "obi_velocity_5m_passive_maker",
+            "volatile_obi_reversion_5m_maker",
+            "spot_pm_lead_lag",
         ],
         size_weight_scale: dec!(1.00),
         allow_unlisted_mined: true,
@@ -54,8 +60,11 @@ pub const PATTERN_POLICY: &[PatternPolicySpec] = &[
             "vol_squeeze_5m_maker",
             "elevated_vol_breakout_maker",
             "obi_velocity_5m_maker",
-            "obi_velocity_5m_passive_maker",
             "ask_exhaustion_5m_maker",
+            "mined_panic_flight_winner_g1_1",
+            "sol_xrp_late_confirm_taker",
+            "btc_vol_breakout_5m_taker",
+            "early_impulse_5m_taker",
         ],
         blocked_strategies: &[],
         size_weight_scale: dec!(0.85),
@@ -68,10 +77,15 @@ pub const PATTERN_POLICY: &[PatternPolicySpec] = &[
             "elevated_vol_breakout_maker",
             "elevated_range_expand_maker",
             "obi_velocity_5m_maker",
-            "obi_velocity_5m_passive_maker",
             "obi_pressure_5m_maker",
             "obi_pressure_5m_passive_maker",
             "mined_panic_flight_winner_g1_1",
+            "sol_xrp_late_confirm_taker",
+            "z_drift_mid_5m_taker",
+            "btc_vol_breakout_5m_taker",
+            "early_impulse_5m_taker",
+            "spot_pm_lead_lag",
+            "late_spot_drift",
         ],
         blocked_strategies: &[],
         size_weight_scale: dec!(1.00),
@@ -83,8 +97,10 @@ pub const PATTERN_POLICY: &[PatternPolicySpec] = &[
         allowed_strategies: &[
             "obi_pressure_5m_maker",
             "obi_pressure_5m_passive_maker",
-            "volatile_obi_reversion_5m_maker",
             "ask_exhaustion_5m_maker",
+            "elevated_vol_breakout_maker",
+            "mined_panic_flight_winner_g1_1",
+            "sol_xrp_late_confirm_taker",
         ],
         blocked_strategies: &[],
         size_weight_scale: dec!(0.65),
@@ -97,9 +113,14 @@ pub const PATTERN_POLICY: &[PatternPolicySpec] = &[
             "obi_pressure_5m_maker",
             "obi_pressure_5m_passive_maker",
             "obi_velocity_5m_maker",
-            "obi_velocity_5m_passive_maker",
-            "volatile_obi_reversion_5m_maker",
             "ask_exhaustion_5m_maker",
+            "elevated_vol_breakout_maker",
+            "mined_panic_flight_winner_g1_1",
+            "sol_xrp_late_confirm_taker",
+            "z_drift_mid_5m_taker",
+            "btc_vol_breakout_5m_taker",
+            "early_impulse_5m_taker",
+            "spot_pm_lead_lag",
         ],
         blocked_strategies: &[],
         size_weight_scale: dec!(0.80),
@@ -108,7 +129,12 @@ pub const PATTERN_POLICY: &[PatternPolicySpec] = &[
     },
     PatternPolicySpec {
         pattern: MarketPattern::ThinBookStress,
-        allowed_strategies: &["obi_pressure_5m_maker", "obi_pressure_5m_passive_maker"],
+        allowed_strategies: &[
+            "obi_pressure_5m_maker",
+            "obi_pressure_5m_passive_maker",
+            "mined_panic_flight_winner_g1_1",
+            "sol_xrp_late_confirm_taker",
+        ],
         blocked_strategies: &[],
         size_weight_scale: dec!(0.50),
         allow_unlisted_mined: false,
@@ -116,13 +142,16 @@ pub const PATTERN_POLICY: &[PatternPolicySpec] = &[
     },
 ];
 
-/// Volatile-native OBI engines permitted when `high_vol_gated` is active.
+/// Volatile-native OBI and verified drift/breakout engines permitted when
+/// `high_vol_gated` is active (risk-scaled by `HIGH_VOL_WEIGHT_CAP`).
 pub const HIGH_VOL_ALLOWED_STRATEGIES: &[&str] = &[
     "obi_pressure_5m_maker",
     "obi_pressure_5m_passive_maker",
     "obi_velocity_5m_maker",
-    "obi_velocity_5m_passive_maker",
-    "volatile_obi_reversion_5m_maker",
+    "elevated_vol_breakout_maker",
+    "mined_panic_flight_winner_g1_1",
+    "sol_xrp_late_confirm_taker",
+    "btc_vol_breakout_5m_taker",
 ];
 
 /// Lookup the static [`PatternPolicySpec`] for `pattern`.
@@ -140,6 +169,39 @@ pub fn pattern_size_weight(pattern: MarketPattern, high_vol_gated: bool) -> Deci
         base.min(HIGH_VOL_WEIGHT_CAP)
     } else {
         base
+    }
+}
+
+/// Low-correlation orthogonal alpha sizing weights derived from the 30-day
+/// blind walk-forward correlation & drawdown matrix (`walkforward-30d-baseline.json`):
+/// - `late_spot_drift`: `0.65x` (routed `PF 1.209`, highest total net `+$1534.36`)
+/// - `spot_pm_lead_lag`: `0.60x` (raw Maker edge `+5.51%`, but routed `PF 1.098`,
+///   `2/6` positive blocks, and 5/6 blocks net negative under Taker drag)
+pub fn orthogonal_strategy_weight(strategy: &str) -> Decimal {
+    match strategy {
+        "spot_pm_lead_lag" => dec!(0.60),
+        "late_spot_drift" => dec!(0.65),
+        "sol_xrp_conviction_drift" => dec!(0.50),
+        _ => Decimal::ONE,
+    }
+}
+
+/// Target daily trade throughput for the 4-asset orthogonal Maker sleeve.
+pub const TARGET_DAILY_TRADES: u32 = 500;
+
+/// Deterministic per-asset staggered quote-refresh offset (ms) across the
+/// 4 primary crypto windows (`BTC`/`ETH`/`SOL`/`XRP`) to avoid synchronized
+/// burst contention and correlated adverse selection.
+pub fn asset_window_stagger_offset_ms(asset: &str) -> i64 {
+    match asset.trim().to_ascii_uppercase().as_str() {
+        "BTC" => 0,
+        "DOGE" => 125,
+        "ETH" => 250,
+        "BNB" => 375,
+        "SOL" => 500,
+        "HYPE" => 625,
+        "XRP" => 750,
+        _ => 0,
     }
 }
 
@@ -265,5 +327,150 @@ mod tests {
             MarketPattern::VolSqueeze,
             true
         ));
+    }
+
+    #[test]
+    fn orthogonal_alpha_trio_matches_pattern_and_high_vol_policy() {
+        for s in ["spot_pm_lead_lag", "late_spot_drift"] {
+            assert!(strategy_allowed_in_pattern(
+                s,
+                MarketPattern::Trending,
+                false
+            ));
+            assert!(!strategy_allowed_in_pattern(
+                s,
+                MarketPattern::ChopWhipsaw,
+                false
+            ));
+            assert!(!strategy_allowed_in_pattern(
+                s,
+                MarketPattern::ThinBookStress,
+                false
+            ));
+            assert!(!strategy_allowed_in_pattern(
+                s,
+                MarketPattern::Trending,
+                true
+            ));
+        }
+        // spot_pm_lead_lag is restricted strictly to Trending/Divergence due to
+        // 30d routed concentration (5/6 blocks negative under Taker drag).
+        assert!(!strategy_allowed_in_pattern(
+            "spot_pm_lead_lag",
+            MarketPattern::Balanced,
+            false
+        ));
+        assert!(!strategy_allowed_in_pattern(
+            "spot_pm_lead_lag",
+            MarketPattern::VolSqueeze,
+            false
+        ));
+        assert!(strategy_allowed_in_pattern(
+            "late_spot_drift",
+            MarketPattern::Balanced,
+            false
+        ));
+        assert!(strategy_allowed_in_pattern(
+            "spot_pm_lead_lag",
+            MarketPattern::Divergence,
+            false
+        ));
+        assert!(!strategy_allowed_in_pattern(
+            "late_spot_drift",
+            MarketPattern::Divergence,
+            false
+        ));
+    }
+
+    #[test]
+    fn orthogonal_strategy_weights_reflect_30d_drawdown_and_correlation() {
+        assert_eq!(orthogonal_strategy_weight("spot_pm_lead_lag"), dec!(0.60));
+        assert_eq!(orthogonal_strategy_weight("late_spot_drift"), dec!(0.65));
+        assert_eq!(
+            orthogonal_strategy_weight("obi_pressure_5m_maker"),
+            Decimal::ONE
+        );
+        assert!(
+            orthogonal_strategy_weight("spot_pm_lead_lag")
+                < orthogonal_strategy_weight("late_spot_drift")
+        );
+    }
+
+    #[test]
+    fn asset_window_stagger_offsets_are_unique_for_seven_pairs() {
+        assert_eq!(TARGET_DAILY_TRADES, 500);
+        let offsets =
+            ["BTC", "ETH", "sol", "XRP", "DOGE", "bnb", "HYPE"].map(asset_window_stagger_offset_ms);
+        assert_eq!(offsets, [0, 250, 500, 750, 125, 375, 625]);
+        assert_eq!(asset_window_stagger_offset_ms("UNKNOWN"), 0);
+    }
+
+    #[test]
+    fn core_four_verified_strategies_route_and_admit_under_smart_routing() {
+        let guard = SpotPanicGuard::default();
+        let core_four = [
+            "elevated_vol_breakout_maker",
+            "mined_panic_flight_winner_g1_1",
+            "sol_xrp_late_confirm_taker",
+            "btc_vol_breakout_5m_taker",
+        ];
+        for s in core_four {
+            assert!(SpotPanicGuard::is_canonical_managed_strategy(s));
+            assert!(strategy_allowed_in_pattern(
+                s,
+                MarketPattern::Balanced,
+                false
+            ));
+            assert!(strategy_allowed_in_pattern(
+                s,
+                MarketPattern::Trending,
+                false
+            ));
+            assert!(strategy_allowed_in_pattern(
+                s,
+                MarketPattern::VolSqueeze,
+                false
+            ));
+            assert!(strategy_allowed_in_pattern(
+                s,
+                MarketPattern::Trending,
+                true
+            ));
+            assert!(
+                guard
+                    .blocks_smart_route_entry_price(dec!(0.86), s)
+                    .is_none(),
+                "verified strategy `{s}` must not be blocked at 0.86 by 0.65 cap"
+            );
+        }
+
+        let early = "early_impulse_5m_taker";
+        assert!(SpotPanicGuard::is_canonical_managed_strategy(early));
+        assert!(strategy_allowed_in_pattern(
+            early,
+            MarketPattern::Balanced,
+            false
+        ));
+        assert!(strategy_allowed_in_pattern(
+            early,
+            MarketPattern::Trending,
+            false
+        ));
+        assert!(strategy_allowed_in_pattern(
+            early,
+            MarketPattern::VolSqueeze,
+            false
+        ));
+        assert!(!strategy_allowed_in_pattern(
+            early,
+            MarketPattern::Trending,
+            true
+        ));
+        assert!(
+            guard
+                .blocks_smart_route_entry_price(dec!(0.84), early)
+                .is_none(),
+            "early_impulse_5m_taker must not be blocked at 0.84 by 0.65 cap"
+        );
     }
 }

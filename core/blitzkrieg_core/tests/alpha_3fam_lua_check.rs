@@ -1,0 +1,512 @@
+//! Integration verification for the 3 orthogonal alpha Lua strategies
+//! transferred from `scripts/walkforward-30d-ci-gate.py`:
+//! - `spot_pm_lead_lag`: 8-15 bps spot move while PM book still lags (<= 0.60)
+//! - `late_spot_drift`: late-window (20-120s) spot drift >= 8 bps from round open
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use blitzkrieg_core::model::{CryptoMarket, OrderbookSnapshot, default_account_id};
+use blitzkrieg_core::strategies::{EngineStrategy, HeldPosition, StrategyCtx};
+use blitzkrieg_core::strategy_engine::lua_loader::{LuaEngineAdapter, load_lua_package};
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+
+const SLOT: i64 = 5_700_100;
+const BASE_MS: i64 = SLOT * 300_000;
+
+fn strategy_dir(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../user_layer/strategies_lua")
+        .join(name)
+}
+
+fn load_optional_adapter(name: &str) -> Option<LuaEngineAdapter> {
+    let dir = strategy_dir(name);
+    if !dir.join("manifest.json").exists() {
+        eprintln!("skipping optional example strategy `{name}`: manifest.json not present");
+        return None;
+    }
+    let loaded = load_lua_package(&dir)
+        .unwrap_or_else(|e| panic!("failed to load Lua strategy `{name}`: {e}"));
+    Some(LuaEngineAdapter::new(loaded.strategy, loaded.tunables))
+}
+
+fn make_market(asset: &str, expires_at_ms: i64) -> CryptoMarket {
+    let lo = asset.to_ascii_lowercase();
+    CryptoMarket {
+        asset: asset.to_string(),
+        condition_id: format!("cond-{lo}"),
+        question_id: format!("q-{lo}"),
+        up_token_id: format!("tok-{lo}-up"),
+        down_token_id: format!("tok-{lo}-down"),
+        up_price: dec!(0.50),
+        down_price: dec!(0.50),
+        expires_at_ms,
+        round_slot: SLOT,
+        round_duration_sec: 300,
+        archive_verdict: false,
+        venue: String::new(),
+        neg_risk: false,
+        question: format!("{asset} 5m up or down"),
+    }
+}
+
+fn make_book(token: &str, bid: Decimal, ask: Decimal, ts: i64) -> OrderbookSnapshot {
+    OrderbookSnapshot::from_levels(
+        token.to_string(),
+        vec![(bid, dec!(400))],
+        vec![(ask, dec!(400))],
+        ts,
+    )
+}
+
+fn feed_books(a: &mut LuaEngineAdapter, books: &HashMap<String, OrderbookSnapshot>, ts: i64) {
+    for (tok, snap) in books {
+        a.on_book(tok, snap, ts);
+    }
+}
+
+#[test]
+fn spot_pm_lead_lag_fires_on_lagged_move_and_honors_thesis_death() {
+    let Some(mut a) = load_optional_adapter("spot_pm_lead_lag") else {
+        return;
+    };
+    let exp = BASE_MS + 300_000;
+    let markets = vec![make_market("BTC", exp)];
+    a.on_round(SLOT, 240, BASE_MS + 60_000);
+
+    let ts0 = BASE_MS + 60_000;
+    let mut books = HashMap::new();
+    books.insert(
+        "tok-btc-up".into(),
+        make_book("tok-btc-up", dec!(0.54), dec!(0.56), ts0),
+    );
+    books.insert(
+        "tok-btc-down".into(),
+        make_book("tok-btc-down", dec!(0.44), dec!(0.46), ts0),
+    );
+    a.on_spot("BTC:RAW", dec!(60000), ts0);
+    feed_books(&mut a, &books, ts0);
+    let fresh0 = |t: &str| books.get(t).cloned();
+    assert!(
+        a.find_candidates(&StrategyCtx::new(&markets, SLOT, 240, ts0, &fresh0))
+            .is_empty(),
+        "must stay silent at round open before spot moves"
+    );
+
+    // +3 bps is below min_sop_bps (8 bps) -> still silent.
+    let ts1 = ts0 + 10_000;
+    a.on_spot("BTC:RAW", dec!(60018), ts1);
+    books.insert(
+        "tok-btc-up".into(),
+        make_book("tok-btc-up", dec!(0.54), dec!(0.56), ts1),
+    );
+    feed_books(&mut a, &books, ts1);
+    let fresh1 = |t: &str| books.get(t).cloned();
+    assert!(
+        a.find_candidates(&StrategyCtx::new(&markets, SLOT, 230, ts1, &fresh1))
+            .is_empty(),
+        "must stay silent on +3 bps move"
+    );
+
+    // +12 bps while PM UP mid = 0.55 (<= 0.60) -> fires passively at best_bid (0.54).
+    let ts2 = ts1 + 10_000;
+    a.on_spot("BTC:RAW", dec!(60072), ts2);
+    books.insert(
+        "tok-btc-up".into(),
+        make_book("tok-btc-up", dec!(0.54), dec!(0.56), ts2),
+    );
+    feed_books(&mut a, &books, ts2);
+    let fresh2 = |t: &str| books.get(t).cloned();
+    let cands = a.find_candidates(&StrategyCtx::new(&markets, SLOT, 220, ts2, &fresh2));
+    assert_eq!(cands.len(), 1, "expected 1 lead-lag entry: {cands:?}");
+    assert_eq!(cands[0].token_id, "tok-btc-up");
+    assert_eq!(cands[0].price, dec!(0.54));
+
+    // Reversal to -15 bps with >= 30s left triggers thesis_death_exit.
+    let held = vec![HeldPosition {
+        strategy: "spot_pm_lead_lag".into(),
+        account_id: default_account_id().to_string(),
+        condition_id: "cond-btc".into(),
+        token_id: "tok-btc-up".into(),
+        direction: "up".into(),
+        shares: "10".into(),
+        entry_price: "0.54".into(),
+        round_slot: SLOT,
+    }];
+    let ts3 = ts2 + 10_000;
+    a.on_spot("BTC:RAW", dec!(59910), ts3);
+    let _ = a.find_candidates(
+        &StrategyCtx::new(&markets, SLOT, 210, ts3, &fresh2).with_positions(&held),
+    );
+    let exits = a.take_exit_intents();
+    assert!(
+        exits
+            .iter()
+            .any(|e| e.reason == "thesis_death_exit" && e.token_id == "tok-btc-up"),
+        "expected thesis_death_exit on reversal: {exits:?}"
+    );
+}
+
+#[test]
+fn late_spot_drift_fires_only_inside_late_window() {
+    let Some(mut a) = load_optional_adapter("late_spot_drift") else {
+        return;
+    };
+    let exp = BASE_MS + 300_000;
+    let markets = vec![make_market("BTC", exp), make_market("SOL", exp)];
+    a.on_round(SLOT, 200, BASE_MS + 100_000);
+
+    let ts0 = BASE_MS + 100_000;
+    let mut books = HashMap::new();
+    books.insert(
+        "tok-btc-up".into(),
+        make_book("tok-btc-up", dec!(0.79), dec!(0.81), ts0),
+    );
+    books.insert(
+        "tok-btc-down".into(),
+        make_book("tok-btc-down", dec!(0.19), dec!(0.21), ts0),
+    );
+    books.insert(
+        "tok-sol-up".into(),
+        make_book("tok-sol-up", dec!(0.79), dec!(0.81), ts0),
+    );
+    books.insert(
+        "tok-sol-down".into(),
+        make_book("tok-sol-down", dec!(0.19), dec!(0.21), ts0),
+    );
+    a.on_spot("BTC:RAW", dec!(100_000.00), ts0);
+    a.on_spot("SOL:RAW", dec!(150.00), ts0);
+    feed_books(&mut a, &books, ts0);
+    let fresh0 = |t: &str| books.get(t).cloned();
+    assert!(
+        a.find_candidates(&StrategyCtx::new(&markets, SLOT, 200, ts0, &fresh0))
+            .is_empty()
+    );
+
+    // +10 bps at time_left = 180s (outside 20-120s window) -> silent.
+    let ts1 = ts0 + 20_000;
+    a.on_spot("BTC:RAW", dec!(100_100.00), ts1);
+    a.on_spot("SOL:RAW", dec!(150.15), ts1);
+    books.insert(
+        "tok-btc-up".into(),
+        make_book("tok-btc-up", dec!(0.79), dec!(0.81), ts1),
+    );
+    books.insert(
+        "tok-sol-up".into(),
+        make_book("tok-sol-up", dec!(0.79), dec!(0.81), ts1),
+    );
+    feed_books(&mut a, &books, ts1);
+    let fresh1 = |t: &str| books.get(t).cloned();
+    assert!(
+        a.find_candidates(&StrategyCtx::new(&markets, SLOT, 180, ts1, &fresh1))
+            .is_empty(),
+        "must stay silent outside 20-120s late window"
+    );
+
+    // Same +10 bps at time_left = 60s (inside 20-120s window) -> fires passively on BTC only (SOL stays silent under BTC,ETH allowlist).
+    let ts2 = BASE_MS + 240_000;
+    a.on_spot("BTC:RAW", dec!(100_100.00), ts2);
+    a.on_spot("SOL:RAW", dec!(150.15), ts2);
+    books.insert(
+        "tok-btc-up".into(),
+        make_book("tok-btc-up", dec!(0.79), dec!(0.81), ts2),
+    );
+    books.insert(
+        "tok-sol-up".into(),
+        make_book("tok-sol-up", dec!(0.79), dec!(0.81), ts2),
+    );
+    feed_books(&mut a, &books, ts2);
+    let fresh2 = |t: &str| books.get(t).cloned();
+    let cands = a.find_candidates(&StrategyCtx::new(&markets, SLOT, 60, ts2, &fresh2));
+    assert_eq!(
+        cands.len(),
+        1,
+        "expected 1 late drift entry (BTC only, SOL silent): {cands:?}"
+    );
+    assert_eq!(cands[0].token_id, "tok-btc-up");
+    assert_eq!(cands[0].price, dec!(0.79));
+
+    // Reversal to -15 bps with >= 30s left triggers thesis_death_exit.
+    let held = vec![HeldPosition {
+        strategy: "late_spot_drift".into(),
+        account_id: default_account_id().to_string(),
+        condition_id: "cond-btc".into(),
+        token_id: "tok-btc-up".into(),
+        direction: "up".into(),
+        shares: "10".into(),
+        entry_price: "0.79".into(),
+        round_slot: SLOT,
+    }];
+    let ts3 = ts2 + 10_000;
+    a.on_spot("BTC:RAW", dec!(99_850.00), ts3);
+    let _ = a
+        .find_candidates(&StrategyCtx::new(&markets, SLOT, 50, ts3, &fresh2).with_positions(&held));
+    let exits = a.take_exit_intents();
+    assert!(
+        exits
+            .iter()
+            .any(|e| e.reason == "thesis_death_exit" && e.token_id == "tok-btc-up"),
+        "expected thesis_death_exit on -15 bps reversal: {exits:?}"
+    );
+}
+
+#[test]
+fn core_favorite_strategies_fire_thesis_death_without_lua_scoping_errors() {
+    for (pkg, token_id, direction, reversal_spot) in [
+        (
+            "mined_panic_flight_winner_g1_1",
+            "tok-btc-down",
+            "down",
+            dec!(100_150.00), // +15 bps against DOWN -> -15 bps signed
+        ),
+        (
+            "elevated_vol_breakout_maker",
+            "tok-btc-up",
+            "up",
+            dec!(99_850.00), // -15 bps against UP
+        ),
+    ] {
+        let Some(mut a) = load_optional_adapter(pkg) else {
+            continue;
+        };
+        let exp = BASE_MS + 300_000;
+        let markets = vec![make_market("BTC", exp)];
+        let ts0 = BASE_MS + 60_000;
+        a.on_round(SLOT, 240, ts0);
+
+        let mut books = HashMap::new();
+        books.insert(
+            "tok-btc-up".into(),
+            make_book("tok-btc-up", dec!(0.50), dec!(0.52), ts0),
+        );
+        books.insert(
+            "tok-btc-down".into(),
+            make_book("tok-btc-down", dec!(0.48), dec!(0.50), ts0),
+        );
+        a.on_spot("BTC:RAW", dec!(100_000.00), ts0);
+        a.on_spot("BTC", dec!(100_000.00), ts0);
+        feed_books(&mut a, &books, ts0);
+        let fresh0 = |t: &str| books.get(t).cloned();
+        let _ = a.find_candidates(&StrategyCtx::new(&markets, SLOT, 240, ts0, &fresh0));
+
+        // Now hold the leg and reverse spot by -15 bps against the held direction with 90s left.
+        let held = vec![HeldPosition {
+            strategy: pkg.into(),
+            account_id: default_account_id().to_string(),
+            condition_id: "cond-btc".into(),
+            token_id: token_id.into(),
+            direction: direction.into(),
+            shares: "10".into(),
+            entry_price: "0.86".into(),
+            round_slot: SLOT,
+        }];
+        let ts1 = BASE_MS + 210_000;
+        a.on_spot("BTC:RAW", reversal_spot, ts1);
+        a.on_spot("BTC", reversal_spot, ts1);
+        let _ = a.find_candidates(
+            &StrategyCtx::new(&markets, SLOT, 90, ts1, &fresh0).with_positions(&held),
+        );
+        let exits = a.take_exit_intents();
+        assert!(
+            exits
+                .iter()
+                .any(|e| e.reason == "thesis_death_exit" && e.token_id == token_id),
+            "{pkg}: expected thesis_death_exit on -15 bps spot reversal, got {exits:?}"
+        );
+    }
+}
+
+#[test]
+fn hf_5m_orthogonal_specialists_fire_on_signal_and_honor_thesis_death() {
+    let cases = [
+        (
+            "z_drift_mid_5m_taker",
+            "BTC",
+            "tok-btc-up",
+            "up",
+            90i64,
+            dec!(0.68),
+            dec!(0.70),
+            dec!(100_180.00), // +18 bps -> z >> 1.15
+            dec!(99_900.00),  // -10 bps -> <= -6 bps thesis death
+        ),
+        (
+            "btc_vol_breakout_5m_taker",
+            "BTC",
+            "tok-btc-up",
+            "up",
+            120i64,
+            dec!(0.79),
+            dec!(0.80),
+            dec!(100_200.00), // +20 bps -> v3 >= 14, sop >= 10, imp >= 4
+            dec!(99_880.00),  // -12 bps -> <= -8 bps thesis death
+        ),
+        (
+            "early_impulse_5m_taker",
+            "BTC",
+            "tok-btc-up",
+            "up",
+            220i64,
+            dec!(0.71),
+            dec!(0.72),
+            dec!(100_180.00), // +18 bps -> sop >= 10, imp >= 5
+            dec!(99_880.00),  // -12 bps -> <= -8 bps thesis death
+        ),
+    ];
+
+    for (pkg, asset, token_id, direction, tl, bid, ask, surge_spot, rev_spot) in cases {
+        let mut a = load_optional_adapter(pkg)
+            .unwrap_or_else(|| panic!("expected canonical 5m specialist `{pkg}` to load"));
+        let exp = BASE_MS + 300_000;
+        let markets = vec![make_market(asset, exp)];
+        let open_spot = match asset {
+            "BTC" => dec!(100_000.00),
+            "ETH" => dec!(3_000.00),
+            _ => dec!(100.00),
+        };
+        let ts0 = BASE_MS + 30_000;
+        a.on_round(SLOT, 270, ts0);
+        let mut books = HashMap::new();
+        books.insert(
+            format!("tok-{}-up", asset.to_ascii_lowercase()),
+            make_book(
+                &format!("tok-{}-up", asset.to_ascii_lowercase()),
+                bid,
+                ask,
+                ts0,
+            ),
+        );
+        books.insert(
+            format!("tok-{}-down", asset.to_ascii_lowercase()),
+            make_book(
+                &format!("tok-{}-down", asset.to_ascii_lowercase()),
+                Decimal::ONE - ask,
+                Decimal::ONE - bid,
+                ts0,
+            ),
+        );
+        a.on_spot(&format!("{asset}:RAW"), open_spot, ts0);
+        a.on_spot(asset, open_spot, ts0);
+        feed_books(&mut a, &books, ts0);
+        let fresh0 = |t: &str| books.get(t).cloned();
+        assert!(
+            a.find_candidates(&StrategyCtx::new(&markets, SLOT, 270, ts0, &fresh0))
+                .is_empty(),
+            "{pkg}: must stay flat at open before spot displacement"
+        );
+
+        let ts1 = exp - tl * 1_000;
+        a.on_spot(&format!("{asset}:RAW"), surge_spot, ts1);
+        a.on_spot(asset, surge_spot, ts1);
+        books.insert(
+            format!("tok-{}-up", asset.to_ascii_lowercase()),
+            make_book(
+                &format!("tok-{}-up", asset.to_ascii_lowercase()),
+                bid,
+                ask,
+                ts1,
+            ),
+        );
+        feed_books(&mut a, &books, ts1);
+        let fresh1 = |t: &str| books.get(t).cloned();
+        let cands = a.find_candidates(&StrategyCtx::new(&markets, SLOT, tl, ts1, &fresh1));
+        assert_eq!(
+            cands.len(),
+            1,
+            "{pkg}: expected 1 entry candidate, got {cands:?}"
+        );
+        assert_eq!(cands[0].token_id, token_id);
+        assert!(
+            cands[0].price >= ask,
+            "{pkg}: marketable taker limit {} must cover ask {ask}",
+            cands[0].price
+        );
+
+        let held = vec![HeldPosition {
+            strategy: pkg.into(),
+            account_id: default_account_id().to_string(),
+            condition_id: format!("cond-{}", asset.to_ascii_lowercase()),
+            token_id: token_id.into(),
+            direction: direction.into(),
+            shares: "10".into(),
+            entry_price: ask.to_string(),
+            round_slot: SLOT,
+        }];
+        let ts2 = ts1 + 5_000;
+        let tl2 = (tl - 5).max(30);
+        a.on_spot(&format!("{asset}:RAW"), rev_spot, ts2);
+        a.on_spot(asset, rev_spot, ts2);
+        let _ = a.find_candidates(
+            &StrategyCtx::new(&markets, SLOT, tl2, ts2, &fresh1).with_positions(&held),
+        );
+        let exits = a.take_exit_intents();
+        assert!(
+            exits
+                .iter()
+                .any(|e| e.reason == "thesis_death_exit" && e.token_id == token_id),
+            "{pkg}: expected thesis_death_exit on reversal, got {exits:?}"
+        );
+    }
+}
+
+#[test]
+fn unified_seven_pair_strategy_enforces_btc_macro_alignment_on_altcoins() {
+    let mut a = load_optional_adapter("btc_vol_breakout_5m_taker")
+        .expect("btc_vol_breakout_5m_taker must load");
+    let exp = BASE_MS + 300_000;
+    let markets = vec![make_market("BTC", exp), make_market("DOGE", exp)];
+    let ts0 = BASE_MS + 30_000;
+    a.on_round(SLOT, 270, ts0);
+
+    let mut books = HashMap::new();
+    books.insert(
+        "tok-doge-up".into(),
+        make_book("tok-doge-up", dec!(0.79), dec!(0.80), ts0),
+    );
+    books.insert(
+        "tok-doge-down".into(),
+        make_book("tok-doge-down", dec!(0.20), dec!(0.21), ts0),
+    );
+    a.on_spot("BTC:RAW", dec!(100_000.00), ts0);
+    a.on_spot("DOGE:RAW", dec!(0.2000), ts0);
+    feed_books(&mut a, &books, ts0);
+    let fresh0 = |t: &str| books.get(t).cloned();
+    assert!(
+        a.find_candidates(&StrategyCtx::new(&markets, SLOT, 270, ts0, &fresh0))
+            .is_empty()
+    );
+
+    // DOGE surges +25 bps while BTC stays flat (+0 bps < btc_align_bps=3.0) -> blocked!
+    let ts1 = exp - 120_000;
+    a.on_spot("BTC:RAW", dec!(100_000.00), ts1);
+    a.on_spot("DOGE:RAW", dec!(0.2005), ts1);
+    books.insert(
+        "tok-doge-up".into(),
+        make_book("tok-doge-up", dec!(0.79), dec!(0.80), ts1),
+    );
+    feed_books(&mut a, &books, ts1);
+    let fresh1 = |t: &str| books.get(t).cloned();
+    assert!(
+        a.find_candidates(&StrategyCtx::new(&markets, SLOT, 120, ts1, &fresh1))
+            .is_empty(),
+        "DOGE breakout must wait for BTC macro alignment"
+    );
+
+    // BTC aligns (+5 bps >= 3.0) -> unified parameterized strategy fires on DOGE without copy-pasting!
+    let ts2 = exp - 110_000;
+    a.on_spot("BTC:RAW", dec!(100_050.00), ts2);
+    a.on_spot("DOGE:RAW", dec!(0.2005), ts2);
+    books.insert(
+        "tok-doge-up".into(),
+        make_book("tok-doge-up", dec!(0.79), dec!(0.80), ts2),
+    );
+    feed_books(&mut a, &books, ts2);
+    let fresh2 = |t: &str| books.get(t).cloned();
+    let cands = a.find_candidates(&StrategyCtx::new(&markets, SLOT, 110, ts2, &fresh2));
+    assert!(
+        cands.iter().any(|c| c.token_id == "tok-doge-up"),
+        "expected unified strategy to fire on DOGE once BTC aligns: {cands:?}"
+    );
+}

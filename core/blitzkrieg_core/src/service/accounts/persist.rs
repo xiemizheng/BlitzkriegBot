@@ -154,6 +154,82 @@ impl Core {
         Ok(())
     }
 
+    /// The account subscribed trading-assets write (`account.assets.set`):
+    /// normalize uppercase + deduplicate → persist FIRST into SQLite
+    /// `account_settings.trading_assets` → apply in memory.
+    /// The set must be non-empty: SQL is the single source of the discovery
+    /// and trading universe, and an empty selection would silently blind the
+    /// account (discovery polls nothing).
+    pub fn set_account_assets_persisting(
+        &mut self,
+        id: &crate::account::AccountId,
+        assets: Vec<String>,
+        actor: &str,
+        reason: &str,
+        now_ms: i64,
+    ) -> CoreResult<Vec<String>> {
+        use crate::schema::ACCOUNT_ASSETS_SET_NOTE;
+        self.accounts.require(id)?;
+        let mut normalized: Vec<String> = Vec::with_capacity(assets.len());
+        for raw in assets {
+            let upper = raw.trim().to_ascii_uppercase();
+            if upper.is_empty() {
+                return Err(CoreError::new(
+                    CoreErrorCode::InvalidParams,
+                    "account.assets.set: empty asset symbol is not allowed".to_string(),
+                ));
+            }
+            if !normalized.contains(&upper) {
+                normalized.push(upper);
+            }
+        }
+        if normalized.is_empty() {
+            return Err(CoreError::new(
+                CoreErrorCode::InvalidParams,
+                "account.assets.set: at least one trading asset must be selected \
+                 (SQL is the only source of the trading universe; an empty set would \
+                 make the account discover and trade nothing)"
+                    .to_string(),
+            ));
+        }
+        let Some(db) = self.account_risk_db.clone() else {
+            return Err(CoreError::new(
+                CoreErrorCode::InvalidParams,
+                "account.assets.set: no SQLite store on this core — persistence \
+                 is disabled (backtests and in-process tests); nothing was applied"
+                    .to_string(),
+            ));
+        };
+        let rendered = serde_json::to_string(&normalized).map_err(|e| {
+            CoreError::new(
+                CoreErrorCode::InvalidParams,
+                format!("account.assets.set: failed to serialize assets JSON: {e}"),
+            )
+        })?;
+        db.save_setting(
+            id.as_str(),
+            crate::risk::account_store::TRADING_ASSETS_SETTING,
+            Some(&rendered),
+        )
+        .map_err(|e| {
+            CoreError::new(
+                CoreErrorCode::InvalidParams,
+                format!("account.assets.set: SQLite persist failed, nothing changed ({e})"),
+            )
+        })?;
+        self.accounts.set_assets(id, normalized.clone(), now_ms)?;
+        tracing::info!(
+            target: "risk",
+            actor = %actor,
+            account = %id,
+            assets = ?normalized,
+            reason = %reason,
+            "account trading assets written — admission gate and discovery read the \
+             new set immediately; re-reads at next boot ({ACCOUNT_ASSETS_SET_NOTE})",
+        );
+        Ok(normalized)
+    }
+
     /// The arb leg configuration in force (`arb.config.get`'s data source).
     /// `None` = unconfigured.
     pub fn arb_leg_config(&self) -> Option<&crate::account::CrossVenueArbConfig> {
@@ -742,6 +818,32 @@ impl Core {
         reason: &str,
         now_ms: i64,
     ) -> CoreResult<Vec<String>> {
+        self.set_account_strategies_persisting_inner(id, strategies, actor, reason, now_ms, false)
+    }
+
+    /// Persist an account's routed strategy set to SQLite while soft-gating
+    /// resident engine scopes in place (no VM teardown / disk reload on
+    /// regime transitions).
+    pub fn set_account_strategies_soft_gated(
+        &mut self,
+        id: &crate::account::AccountId,
+        strategies: Vec<String>,
+        actor: &str,
+        reason: &str,
+        now_ms: i64,
+    ) -> CoreResult<Vec<String>> {
+        self.set_account_strategies_persisting_inner(id, strategies, actor, reason, now_ms, true)
+    }
+
+    fn set_account_strategies_persisting_inner(
+        &mut self,
+        id: &crate::account::AccountId,
+        strategies: Vec<String>,
+        actor: &str,
+        reason: &str,
+        now_ms: i64,
+        soft_gate: bool,
+    ) -> CoreResult<Vec<String>> {
         use crate::schema::ACCOUNT_STRATEGIES_SET_NOTE;
         self.accounts.require(id)?;
         // Dedupe + order-stable: an assignment that names a strategy twice
@@ -891,7 +993,11 @@ impl Core {
         // rebuild then drops every flat scope of the account (the INHERIT
         // reading this used to carry was retired: per-account assignments
         // are the only truth, the default account included).
-        let kept_exits_only = self.rebuild_account_scopes(id, &requested, &held);
+        let kept_exits_only = if soft_gate {
+            self.apply_route_admission(id, &requested, &held)
+        } else {
+            self.rebuild_account_scopes(id, &requested, &held)
+        };
         for name in &new_names {
             self.lifecycle_registry.admit(name);
         }
@@ -901,11 +1007,34 @@ impl Core {
             account = %id,
             strategies = ?requested,
             exits_only = ?kept_exits_only,
+            soft_gate,
             reason = %reason,
-            "account strategy assignment written — engine scopes rebuilt, \
+            "account strategy assignment written — engine scopes synced, \
              re-read at next boot ({ACCOUNT_STRATEGIES_SET_NOTE})",
         );
         Ok(kept_exits_only)
+    }
+
+    /// Soft-gated engine half of Smart Routing: toggles `route_admitted` on
+    /// resident scopes in place without destroying Lua VMs or re-reading disk.
+    pub(crate) fn apply_route_admission(
+        &mut self,
+        id: &crate::account::AccountId,
+        admitted: &[String],
+        held: &[String],
+    ) -> Vec<String> {
+        let account = id.as_str().to_string();
+        let kept = {
+            let Some(engine) = self.engine.as_mut() else {
+                return Vec::new();
+            };
+            let sources: std::collections::HashMap<String, String> =
+                engine.scope_sources().into_iter().collect();
+            let mut build = |name: &str, account: &str| build_lua_scope(&sources, name, account);
+            engine.apply_route_admission(&account, admitted, held, &mut build)
+        };
+        self.rewire_hot_params(blitzkrieg_market_api::net::now_ms());
+        kept
     }
 
     /// The engine half of an enablement-set write: delegate to the engine's
@@ -1225,6 +1354,13 @@ impl Core {
                     .to_string(),
             ));
         };
+        let default_assets = crate::risk::account_store::default_trading_assets();
+        let default_assets_json = serde_json::to_string(&default_assets).map_err(|e| {
+            CoreError::new(
+                CoreErrorCode::Internal,
+                format!("account.create: failed to serialize default trading_assets: {e}"),
+            )
+        })?;
         store
             .save_account_create(id.as_str(), name, venue, &credential_keys)
             .map_err(|e| {
@@ -1234,6 +1370,18 @@ impl Core {
                         "account.create: persist failed, nothing changed: {}",
                         e.message
                     ),
+                )
+            })?;
+        store
+            .put_setting(
+                crate::store::AccountScope::new(&id),
+                crate::risk::account_store::TRADING_ASSETS_SETTING,
+                Some(&default_assets_json),
+            )
+            .map_err(|e| {
+                CoreError::new(
+                    CoreErrorCode::Internal,
+                    format!("account.create: default trading_assets persist failed ({e})"),
                 )
             })?;
         self.accounts.insert(crate::account::Account {
@@ -1246,6 +1394,7 @@ impl Core {
             trading_enabled: true,
             strategies: Vec::new(),
             rounds: Vec::new(),
+            assets: default_assets,
             opening_equity: None,
             updated_at_ms: now_ms,
         })?;

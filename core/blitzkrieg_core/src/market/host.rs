@@ -1026,6 +1026,25 @@ impl MarketHost for CoreHost {
         })
     }
 
+    fn discovery_assets<'a>(&'a self, venue: &str) -> BoxFuture<'a, Option<Vec<String>>> {
+        let venue = venue.to_string();
+        Box::pin(async move {
+            let c = self.core.lock().await;
+            // SQL is the only source: an empty list is authoritative ("nothing
+            // selected"), never a cue to fall back to a boot-time list.
+            Some(c.effective_discovery_assets(&venue))
+        })
+    }
+
+    fn spot_assets<'a>(&'a self) -> BoxFuture<'a, Option<Vec<String>>> {
+        Box::pin(async move {
+            let c = self.core.lock().await;
+            // Spot subscriptions dynamically mirror accounts' SQLite
+            // trading_assets (plus configured arb pairs) — never hardcoded.
+            Some(c.effective_spot_assets())
+        })
+    }
+
     fn install_subscription_control<'a>(
         &'a self,
         plugin: &str,

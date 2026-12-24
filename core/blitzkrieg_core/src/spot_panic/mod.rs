@@ -522,6 +522,10 @@ pub struct SpotPanicGuard {
     pending_transitions: VecDeque<SpotPanicTransition>,
     liquidity_cliff: LiquidityCliffGuard,
     pattern_state: pattern::PatternState,
+    /// Optional runtime-discovered strategy pool injected from `manifest.json`.
+    /// When `Some`, [`Self::active_strategy_pool`] returns this list instead of
+    /// the static fallback [`Self::CANONICAL_MANAGED_STRATEGIES`].
+    registered_strategies: Option<Vec<String>>,
 }
 
 impl Default for SpotPanicGuard {
@@ -558,6 +562,7 @@ impl SpotPanicGuard {
             pending_transitions: VecDeque::new(),
             liquidity_cliff: LiquidityCliffGuard::default(),
             pattern_state: pattern::PatternState::new(),
+            registered_strategies: None,
         }
     }
 
@@ -756,14 +761,44 @@ impl SpotPanicGuard {
         self.eligible_pool_for_regime()
     }
 
-    /// Canonical asset-agnostic strategy pool routed by macro regime (#799 / #803 / #808 / v0.4.6 HF):
-    /// 7 empirically verified +EV, high-WR, low-correlation Maker strategies
-    /// (keeps orthogonal `obi_velocity_5m_maker` from #833 and removes
-    /// `vol_squeeze_5m_maker` from default auto-routing after 45.77h A/B showed
-    /// it cannibalized `ask_exhaustion_5m_maker` even as True Maker).
-    /// - `Normal` / `Elevated`: all 7 active winners (high-vol/panic makers self-gate on vol60/drop25;
-    /// - `Normal` / `Elevated`: returns the full 11-strategy canonical orthogonal Maker
-    ///   universe before microstructure pattern and causal 3-minute micro-volatility
+    /// Dynamically register the active strategy pool discovered at runtime
+    /// (e.g. from `user_layer/strategies_lua/*/manifest.json`), decoupling core
+    /// routing from hardcoded strategy names.
+    pub fn set_registered_strategies(&mut self, names: Vec<String>) {
+        let mut unique = Vec::with_capacity(names.len());
+        let mut seen = HashSet::with_capacity(names.len());
+        for name in names {
+            let trimmed = name.trim().to_string();
+            if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
+                unique.push(trimmed);
+            }
+        }
+        self.registered_strategies = Some(unique);
+    }
+
+    /// Active strategy pool for the current macro regime. Prefers the
+    /// runtime-registered pool when set via [`Self::set_registered_strategies`],
+    /// falling back to [`Self::CANONICAL_MANAGED_STRATEGIES`].
+    /// Returns an empty list in `Panic` and `Unsure` (fail-closed).
+    pub fn active_strategy_pool(&self) -> Vec<String> {
+        match self.level() {
+            SpotPanicLevel::Panic | SpotPanicLevel::Unsure => Vec::new(),
+            SpotPanicLevel::Normal | SpotPanicLevel::Elevated => {
+                if let Some(ref reg) = self.registered_strategies {
+                    reg.clone()
+                } else {
+                    Self::CANONICAL_MANAGED_STRATEGIES
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect()
+                }
+            }
+        }
+    }
+
+    /// Canonical asset-agnostic strategy pool routed by macro regime.
+    /// - `Normal` / `Elevated`: returns the built-in fallback Maker universe
+    ///   before microstructure pattern and causal 3-minute micro-volatility
     ///   filtering in `pattern.rs`.
     /// - `Panic`: empty pool (fail-closed).
     /// - `Unsure`: empty pool (fail-closed).
@@ -777,8 +812,9 @@ impl SpotPanicGuard {
         }
     }
 
-    /// Full universe of canonical built-in strategies managed by automatic regime routing.
-    /// 11 verified orthogonal Maker strategies in `user_layer/strategies_lua/`.
+    /// Static fallback universe of built-in strategies managed by automatic
+    /// regime routing when no dynamic pool has been registered via
+    /// [`Self::set_registered_strategies`].
     pub const CANONICAL_MANAGED_STRATEGIES: &'static [&'static str] = &[
         "vol_squeeze_5m_maker",
         "obi_pressure_5m_maker",
@@ -790,7 +826,13 @@ impl SpotPanicGuard {
         "elevated_vol_breakout_maker",
         "elevated_range_expand_maker",
         "mined_panic_flight_winner_g1_1",
-        "mined_passive_panic_vacuum",
+        "sol_xrp_conviction_drift",
+        "sol_xrp_late_confirm_taker",
+        "z_drift_mid_5m_taker",
+        "btc_vol_breakout_5m_taker",
+        "early_impulse_5m_taker",
+        "spot_pm_lead_lag",
+        "late_spot_drift",
     ];
 
     /// Full universe of canonical strategies managed by automatic regime routing.
@@ -1058,6 +1100,37 @@ impl SpotPanicGuard {
             SpotPanicLevel::Unsure | SpotPanicLevel::Panic => self.eligible_pool_for_regime(),
             SpotPanicLevel::Normal | SpotPanicLevel::Elevated => {
                 self.filter_pool_by_pattern(self.eligible_pool_for_regime())
+            }
+        }
+    }
+
+    /// True if `strategy` is permitted under the active macro regime,
+    /// microstructure `MarketPattern`, and causal `high_vol_gated` state.
+    pub fn is_strategy_allowed_in_current_pattern(&self, strategy: &str) -> bool {
+        if matches!(self.level(), SpotPanicLevel::Unsure | SpotPanicLevel::Panic) {
+            return false;
+        }
+        policy::strategy_allowed_in_pattern(
+            strategy,
+            self.market_pattern(),
+            self.pattern_state.high_vol_gated,
+        )
+    }
+
+    /// Dynamic Smart Routing target pool: uses `active_strategy_pool()` (which
+    /// honors `set_registered_strategies` when configured and falls back to
+    /// `CANONICAL_MANAGED_STRATEGIES`), filtered by macro fail-closed regimes
+    /// and the declarative `PATTERN_POLICY` matrix.
+    pub fn smart_route_active_pool(&self, _now_ms: i64) -> Vec<String> {
+        match self.level() {
+            SpotPanicLevel::Unsure | SpotPanicLevel::Panic => Vec::new(),
+            SpotPanicLevel::Normal | SpotPanicLevel::Elevated => {
+                let pattern = self.market_pattern();
+                let high_vol_gated = self.pattern_state.high_vol_gated;
+                self.active_strategy_pool()
+                    .into_iter()
+                    .filter(|s| policy::strategy_allowed_in_pattern(s, pattern, high_vol_gated))
+                    .collect()
             }
         }
     }
@@ -1967,6 +2040,11 @@ impl SpotPanicGuard {
             || Self::is_high_vol_specialist(strategy)
             || strategy == "atomic_batch"
             || strategy == "passive_market_maker"
+            || strategy == "mined_panic_flight_winner_g1_1"
+            || strategy == "sol_xrp_late_confirm_taker"
+            || strategy == "z_drift_mid_5m_taker"
+            || strategy == "btc_vol_breakout_5m_taker"
+            || strategy == "early_impulse_5m_taker"
             || strategy.contains("market_maker")
             || strategy.contains("slow_mm")
         {
@@ -2111,14 +2189,22 @@ impl SpotPanicGuard {
     /// - High-price negative-odds tail (`> 0.75`) steps down (`0.50x` for `0.75..=0.85`,
     ///   `0.30x` for `> 0.85`) because payout is capped at $1.00.
     ///
-    /// Applies to Smart-Routed directional strategies (`*_maker`, `mined_*`) while exempting
-    /// delta-neutral `pair_*`, market makers, and non-smart-routed legacy strategies.
+    /// Applies to Smart-Routed directional strategies (`*_maker`, `mined_*`, and
+    /// canonical managed directional takers) while exempting delta-neutral `pair_*`,
+    /// market makers, and non-smart-routed legacy strategies.
     pub fn payoff_size_scale(&self, strategy: &str, price: Decimal) -> Decimal {
-        let is_managed_directional = (strategy.ends_with("_maker")
-            || strategy.starts_with("mined_"))
-            && !strategy.starts_with("pair_")
-            && !strategy.contains("market_maker")
-            && !strategy.contains("slow_mm");
+        let is_canonical_taker = matches!(
+            strategy,
+            "sol_xrp_late_confirm_taker"
+                | "btc_vol_breakout_5m_taker"
+                | "z_drift_mid_5m_taker"
+                | "early_impulse_5m_taker"
+        );
+        let is_managed_directional =
+            (strategy.ends_with("_maker") || strategy.starts_with("mined_") || is_canonical_taker)
+                && !strategy.starts_with("pair_")
+                && !strategy.contains("market_maker")
+                && !strategy.contains("slow_mm");
         if !self.cfg.enabled
             || !self.auto_route
             || !self.cfg.payoff_sizing_enabled

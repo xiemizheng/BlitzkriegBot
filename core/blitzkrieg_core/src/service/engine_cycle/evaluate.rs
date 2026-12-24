@@ -1986,7 +1986,7 @@ impl Core {
             return;
         }
         let cap = (req.price + Decimal::new(2, 2)).min(Decimal::new(99, 2));
-        let Some((_, worst, chase_size)) = self.marketable_walk_up_to(
+        let Some((walk_vwap, worst, chase_size)) = self.marketable_walk_up_to(
             crate::model::Side::Buy,
             &req.token_id,
             req.size,
@@ -1996,6 +1996,18 @@ impl Core {
         ) else {
             return;
         };
+        let impact = (walk_vwap - best_ask).max(Decimal::ZERO);
+        let fee_per_share = crate::exit_policy::fee_schedule().fee_per_share(worst);
+        let expected_slip = self
+            .realized_slippage
+            .expected_taker_slippage(&req.strategy)
+            .max(Decimal::ZERO);
+        let exec_drag = fee_per_share + expected_slip + impact;
+        let remaining_upside = (Decimal::ONE - worst).max(Decimal::ZERO);
+        if remaining_upside < exec_drag * crate::spot_panic::SMART_ROUTE_TAKER_MIN_UPSIDE_DRAG_MULT
+        {
+            return;
+        }
         req.mode = crate::model::FillPolicy::Taker;
         req.price = worst;
         req.size = chase_size;
@@ -2019,10 +2031,19 @@ impl Core {
         live_quant: bool,
         now_ms: i64,
     ) -> bool {
-        let regime_scale = self.spot_panic_guard.size_scale_for(strategy_name);
+        let regime_scale = self
+            .spot_panic_guard
+            .size_scale_for(strategy_name)
+            .min(self.spot_panic_guard.pattern_size_weight());
         if regime_scale <= Decimal::ZERO {
             return false;
         }
+        let orthogonal_scale =
+            if self.spot_panic_guard.is_enabled() && self.spot_panic_guard.auto_route_enabled() {
+                crate::spot_panic::policy::orthogonal_strategy_weight(strategy_name)
+            } else {
+                Decimal::ONE
+            };
         let probation_scale = if live_quant {
             self.lifecycle_registry.active_size_scale(strategy_name)
         } else {
@@ -2268,6 +2289,7 @@ impl Core {
         let downside_scale = early_scale
             * payoff_scale
             * regime_scale
+            * orthogonal_scale
             * dd_scale
             * probation_scale
             * corr_scale

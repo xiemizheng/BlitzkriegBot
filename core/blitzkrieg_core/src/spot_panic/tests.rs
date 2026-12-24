@@ -242,62 +242,30 @@ fn expiring_round_tokens_are_exempt_from_bid_depth_vacuum() {
 }
 
 #[test]
-fn managed_strategies_pool_reaches_11_without_duplicates() {
+fn managed_strategies_pool_is_unique_and_consistent_across_regimes() {
     let mut g = SpotPanicGuard::default();
     let managed = g.managed_strategies();
-    assert_eq!(
-        managed.len(),
-        11,
-        "managed_strategies should contain 11 canonical verified orthogonal Maker strategies"
+    assert!(
+        !managed.is_empty(),
+        "managed_strategies fallback pool must not be empty"
     );
     let unique: HashSet<&str> = managed.iter().copied().collect();
     assert_eq!(
         unique.len(),
-        11,
+        managed.len(),
         "managed_strategies must not contain duplicates"
     );
-    for canonical in [
-        "vol_squeeze_5m_maker",
-        "obi_pressure_5m_maker",
-        "obi_pressure_5m_passive_maker",
-        "obi_velocity_5m_maker",
-        "obi_velocity_5m_passive_maker",
-        "volatile_obi_reversion_5m_maker",
-        "ask_exhaustion_5m_maker",
-        "elevated_vol_breakout_maker",
-        "elevated_range_expand_maker",
-        "mined_panic_flight_winner_g1_1",
-        "mined_passive_panic_vacuum",
-    ] {
-        assert!(unique.contains(canonical), "missing canonical {canonical}");
+    for &name in managed {
+        assert!(
+            !name.starts_with("pair_"),
+            "pair strategies are exempt and must not be in directional pool: {name}"
+        );
     }
     assert!(!unique.contains("passive_market_maker"));
 
-    // Normal regime: eligible_pool_for_regime returns all 11 canonical Makers before pattern filtering.
-    assert_eq!(g.recommended_strategies().len(), 11);
-    assert_eq!(g.eligible_pool_for_regime().len(), 11);
-    for pruned in [
-        "passive_market_maker",
-        "mid_snapback_5m_maker",
-        "beta_diverge_5m_maker",
-        "elevated_sol_eth_open_vol_maker",
-        "mined_mid_spot_accel",
-        "reversion_fade_5m_maker",
-        "pair_passive_5m_maker",
-        "pair_mid_5m_maker",
-        "pair_tight_5m_maker",
-        "elevated_dual_5m_maker",
-        "elevated_snr_5m_maker",
-        "squeeze_fade_5m_maker",
-        "thin_book_anchor_5m_maker",
-        "trend_pullback_5m_maker",
-        "late_drift_5m_maker",
-        "consensus_fade_5m_maker",
-        "btc_lead_lag_5m_taker",
-        "panic_rebound_5m_maker",
-    ] {
-        assert!(!g.eligible_pool_for_regime().contains(&pruned));
-    }
+    // Normal regime: eligible_pool_for_regime matches managed pool before pattern filtering.
+    assert_eq!(g.recommended_strategies().len(), managed.len());
+    assert_eq!(g.eligible_pool_for_regime().len(), managed.len());
     for s in g
         .recommended_strategies()
         .into_iter()
@@ -309,20 +277,28 @@ fn managed_strategies_pool_reaches_11_without_duplicates() {
         );
     }
 
-    // Elevated regime (> 2.5% 1h move without panic drop): keeps all 11 canonical Makers before pattern/vol filtering.
+    // Dynamic registration overrides the static fallback pool cleanly.
+    g.set_registered_strategies(vec![
+        "custom_alpha_a".to_string(),
+        "custom_alpha_b".to_string(),
+        "custom_alpha_a".to_string(),
+        "  ".to_string(),
+    ]);
+    assert_eq!(
+        g.active_strategy_pool(),
+        vec!["custom_alpha_a".to_string(), "custom_alpha_b".to_string()]
+    );
+
+    // Elevated regime (> 2.5% 1h move without panic drop): keeps full pool before pattern/vol filtering.
     let t0 = 1_700_000_000_000i64;
     g.on_spot("BTC", dec!(60000), t0);
     g.on_spot("BTC", dec!(61600), t0 + 120_000);
     assert_eq!(g.level(), SpotPanicLevel::Elevated);
-    assert_eq!(g.recommended_strategies().len(), 11);
-    assert_eq!(g.eligible_pool_for_regime().len(), 11);
-    assert!(
-        g.eligible_pool_for_regime()
-            .contains(&"obi_velocity_5m_passive_maker")
-    );
-    assert!(
-        g.eligible_pool_for_regime()
-            .contains(&"volatile_obi_reversion_5m_maker")
+    assert_eq!(g.recommended_strategies().len(), managed.len());
+    assert_eq!(g.eligible_pool_for_regime().len(), managed.len());
+    assert_eq!(
+        g.active_strategy_pool(),
+        vec!["custom_alpha_a".to_string(), "custom_alpha_b".to_string()]
     );
     for s in g
         .recommended_strategies()
@@ -335,11 +311,12 @@ fn managed_strategies_pool_reaches_11_without_duplicates() {
         );
     }
 
-    // Panic regime (> 2% 1m crash): fail-closed empty pool (0 active strategies, 0 default exempt)
+    // Panic regime (> 2% 1m crash): fail-closed empty pool (0 active strategies, 0 default exempt).
     g.on_spot("BTC", dec!(58000), t0 + 121_000);
     assert_eq!(g.level(), SpotPanicLevel::Panic);
     assert!(g.recommended_strategies().is_empty());
     assert!(g.eligible_pool_for_regime().is_empty());
+    assert!(g.active_strategy_pool().is_empty());
     assert!(g.exempt_strategies_sorted().is_empty());
 }
 
@@ -594,8 +571,9 @@ fn early_entry_light_sizing_scales_only_high_price_above_120s() {
 fn payoff_size_scale_applies_bilateral_price_band_risk_parity() {
     let mut g = SpotPanicGuard::default();
     let maker = "elevated_vol_breakout_maker";
+    let taker = "btc_vol_breakout_5m_taker";
     let mined = "mined_mid_spot_accel";
-    for strat in [maker, mined] {
+    for strat in [maker, taker, mined] {
         // Convex cheap band (< 0.40): 0.85x
         assert_eq!(g.payoff_size_scale(strat, dec!(0.25)), dec!(0.85));
         assert_eq!(g.payoff_size_scale(strat, dec!(0.39)), dec!(0.85));
@@ -949,7 +927,6 @@ fn smart_route_micro_vol_pool_activates_elevated_and_panic_makers_without_macro_
     assert!(calm_pool.contains(&"elevated_vol_breakout_maker"));
     assert!(!calm_pool.contains(&"elevated_range_expand_maker"));
     assert!(calm_pool.contains(&"mined_panic_flight_winner_g1_1"));
-    assert!(!calm_pool.contains(&"mined_passive_panic_vacuum"));
     assert!(!calm_pool.contains(&"mid_snapback_5m_maker"));
     assert!(!calm_pool.contains(&"beta_diverge_5m_maker"));
     assert!(!calm_pool.contains(&"elevated_sol_eth_open_vol_maker"));
@@ -977,7 +954,6 @@ fn smart_route_micro_vol_pool_activates_elevated_and_panic_makers_without_macro_
     assert!(elev_pool.contains(&"elevated_vol_breakout_maker"));
     assert!(!elev_pool.contains(&"elevated_range_expand_maker"));
     assert!(elev_pool.contains(&"mined_panic_flight_winner_g1_1"));
-    assert!(!elev_pool.contains(&"mined_passive_panic_vacuum"));
     assert!(!elev_pool.contains(&"mid_snapback_5m_maker"));
     assert!(!elev_pool.contains(&"beta_diverge_5m_maker"));
     assert!(!elev_pool.contains(&"elevated_sol_eth_open_vol_maker"));
@@ -999,7 +975,6 @@ fn smart_route_micro_vol_pool_activates_elevated_and_panic_makers_without_macro_
     assert!(normal_high_micro_pool.contains(&"elevated_vol_breakout_maker"));
     assert!(!normal_high_micro_pool.contains(&"elevated_range_expand_maker"));
     assert!(normal_high_micro_pool.contains(&"mined_panic_flight_winner_g1_1"));
-    assert!(!normal_high_micro_pool.contains(&"mined_passive_panic_vacuum"));
     assert!(!normal_high_micro_pool.contains(&"panic_rebound_5m_maker"));
     assert!(!normal_high_micro_pool.contains(&"panic_crush_5m_maker"));
 
@@ -1231,11 +1206,11 @@ fn market_pattern_recognition_classifies_all_microstructures_and_enforces_dwell(
     assert!(!trend_pool.contains(&"vol_squeeze_5m_maker"));
     assert!(!trend_pool.contains(&"volatile_obi_reversion_5m_maker"));
     assert!(!trend_pool.contains(&"ask_exhaustion_5m_maker"));
-    assert!(!trend_pool.contains(&"mined_passive_panic_vacuum"));
     assert!(trend_pool.contains(&"elevated_vol_breakout_maker"));
     assert!(trend_pool.contains(&"elevated_range_expand_maker"));
     assert!(trend_pool.contains(&"obi_pressure_5m_maker"));
-    assert!(trend_pool.contains(&"obi_velocity_5m_passive_maker"));
+    assert!(!trend_pool.contains(&"obi_velocity_5m_passive_maker"));
+    assert!(trend_pool.contains(&"obi_velocity_5m_maker"));
 
     // 2. Defensive preemption: ChopWhipsaw (>=2 round-open flips + low ER < 0.30)
     //    preempts Trending immediately and routes anti-whipsaw OBI/reversion/exhaustion/vacuum only.
@@ -1256,11 +1231,12 @@ fn market_pattern_recognition_classifies_all_microstructures_and_enforces_dwell(
     assert_eq!(g_trend.market_pattern(), MarketPattern::ChopWhipsaw);
     let chop_pool = g_trend.smart_route_target_pool(t_chop);
     assert!(chop_pool.contains(&"ask_exhaustion_5m_maker"));
-    assert!(chop_pool.contains(&"volatile_obi_reversion_5m_maker"));
+    assert!(!chop_pool.contains(&"volatile_obi_reversion_5m_maker"));
     assert!(chop_pool.contains(&"obi_pressure_5m_maker"));
     assert!(chop_pool.contains(&"obi_pressure_5m_passive_maker"));
-    assert!(!chop_pool.contains(&"mined_passive_panic_vacuum"));
-    assert!(!chop_pool.contains(&"elevated_vol_breakout_maker"));
+    assert!(chop_pool.contains(&"elevated_vol_breakout_maker"));
+    assert!(!chop_pool.contains(&"sol_xrp_conviction_drift"));
+    assert!(chop_pool.contains(&"sol_xrp_late_confirm_taker"));
     assert!(!chop_pool.contains(&"elevated_range_expand_maker"));
     assert!(!chop_pool.contains(&"vol_squeeze_5m_maker"));
 
@@ -1283,9 +1259,14 @@ fn market_pattern_recognition_classifies_all_microstructures_and_enforces_dwell(
     let div_pool = g_div.smart_route_target_pool(t_div);
     assert!(div_pool.contains(&"ask_exhaustion_5m_maker"));
     assert!(div_pool.contains(&"obi_pressure_5m_maker"));
-    assert!(div_pool.contains(&"obi_velocity_5m_passive_maker"));
-    assert!(div_pool.contains(&"volatile_obi_reversion_5m_maker"));
-    assert!(!div_pool.contains(&"elevated_vol_breakout_maker"));
+    assert!(!div_pool.contains(&"obi_velocity_5m_passive_maker"));
+    assert!(!div_pool.contains(&"volatile_obi_reversion_5m_maker"));
+    assert!(div_pool.contains(&"obi_velocity_5m_maker"));
+    assert!(div_pool.contains(&"elevated_vol_breakout_maker"));
+    assert!(!div_pool.contains(&"sol_xrp_conviction_drift"));
+    assert!(div_pool.contains(&"sol_xrp_late_confirm_taker"));
+    assert!(div_pool.contains(&"btc_vol_breakout_5m_taker"));
+    assert!(div_pool.contains(&"z_drift_mid_5m_taker"));
     assert!(!div_pool.contains(&"vol_squeeze_5m_maker"));
 
     // 4. VolSqueeze: 180s range >= 15 bps followed by tight 45s coil <= 2 bps
@@ -1312,9 +1293,9 @@ fn market_pattern_recognition_classifies_all_microstructures_and_enforces_dwell(
     assert!(sq_pool.contains(&"vol_squeeze_5m_maker"));
     assert!(sq_pool.contains(&"ask_exhaustion_5m_maker"));
     assert!(sq_pool.contains(&"elevated_vol_breakout_maker"));
-    assert!(sq_pool.contains(&"obi_velocity_5m_passive_maker"));
+    assert!(!sq_pool.contains(&"obi_velocity_5m_passive_maker"));
+    assert!(sq_pool.contains(&"obi_velocity_5m_maker"));
     assert!(!sq_pool.contains(&"elevated_range_expand_maker"));
-    assert!(!sq_pool.contains(&"mined_passive_panic_vacuum"));
 
     // 5. ThinBookStress: 2 drained tokens (< 4 global Panic threshold)
     //    -> defensive OBI bid-wall engines only.
@@ -1338,8 +1319,15 @@ fn market_pattern_recognition_classifies_all_microstructures_and_enforces_dwell(
     let thin_pool = g_thin.smart_route_target_pool(t_thin + 600);
     assert_eq!(
         thin_pool,
-        vec!["obi_pressure_5m_maker", "obi_pressure_5m_passive_maker"]
+        vec![
+            "obi_pressure_5m_maker",
+            "obi_pressure_5m_passive_maker",
+            "mined_panic_flight_winner_g1_1",
+            "sol_xrp_late_confirm_taker",
+        ]
     );
+    assert!(!thin_pool.contains(&"btc_vol_breakout_5m_taker"));
+    assert!(!thin_pool.contains(&"z_drift_mid_5m_taker"));
 }
 
 #[test]
@@ -1705,8 +1693,10 @@ fn causal_high_vol_routing_gate_routes_only_volatile_native_makers_at_30bps() {
             "obi_pressure_5m_maker",
             "obi_pressure_5m_passive_maker",
             "obi_velocity_5m_maker",
-            "obi_velocity_5m_passive_maker",
-            "volatile_obi_reversion_5m_maker",
+            "elevated_vol_breakout_maker",
+            "mined_panic_flight_winner_g1_1",
+            "sol_xrp_late_confirm_taker",
+            "btc_vol_breakout_5m_taker",
         ]
     );
 

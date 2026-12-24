@@ -214,8 +214,8 @@ async function doResetTrading(): Promise<void> {
     <!-- ── 会话与访问 token ─────────────────────────────────────────────── -->
     <Card>
       <CardHeader label="会话与访问 token">
-        <template #title>
-          <KeyRound class="size-4 text-faint-fg" />
+        <template #icon>
+          <KeyRound />
         </template>
         <template #action>
           <Badge :variant="sessionBadge.variant" dot>
@@ -262,8 +262,8 @@ async function doResetTrading(): Promise<void> {
 
     <Card class="mt-3.5">
       <CardHeader label="环境变量">
-        <template #title>
-          <FileKey class="size-4 text-faint-fg" />
+        <template #icon>
+          <FileKey />
         </template>
       </CardHeader>
       <div class="flex items-start justify-between gap-3">
@@ -285,8 +285,8 @@ async function doResetTrading(): Promise<void> {
     <!-- ── Polymarket CLOB 断线撤单心跳（Dead-man's Switch）──────────────── -->
     <Card class="mt-3.5">
       <CardHeader label="交易所断线撤单心跳">
-        <template #title>
-          <HeartPulse class="size-4 text-faint-fg" />
+        <template #icon>
+          <HeartPulse />
         </template>
         <template #action>
           <Badge :variant="heartbeatEnabled ? 'up' : 'outline'" dot>
@@ -314,8 +314,8 @@ async function doResetTrading(): Promise<void> {
     <!-- ── 还原当前账户到初始状态 ──────────────────────────────────────────── -->
     <Card class="mt-3.5">
       <CardHeader label="还原当前账户到初始状态">
-        <template #title>
-          <RotateCcw class="size-4 text-faint-fg" />
+        <template #icon>
+          <RotateCcw />
         </template>
       </CardHeader>
 
@@ -357,8 +357,8 @@ async function doResetTrading(): Promise<void> {
     <Card class="mt-3.5">
       <!-- issue 393 (③): same icon-leads-title pattern as every other card. -->
       <CardHeader label="外观与刷新">
-        <template #title>
-          <SlidersHorizontal class="size-4 text-faint-fg" />
+        <template #icon>
+          <SlidersHorizontal />
         </template>
       </CardHeader>
       <div class="grid gap-4 sm:grid-cols-2">
@@ -391,8 +391,8 @@ async function doResetTrading(): Promise<void> {
          「去哪申请、哪个变量填什么」。 ─────────────── -->
     <Card class="mt-3.5">
       <CardHeader label="如何创建 API 与钱包配置教程">
-        <template #title>
-          <KeyRound class="size-4 text-faint-fg" />
+        <template #icon>
+          <KeyRound />
         </template>
       </CardHeader>
       <div class="space-y-3 text-[12px] text-muted-fg">
@@ -497,7 +497,7 @@ async function doResetTrading(): Promise<void> {
           </table>
         </div>
         <p class="text-[11.5px] text-faint-fg">
-          安全：值只下行不回显，加密持久化在本机 SQLite（仅属主可读）；PolyBolt 钱包私钥保存后热加载立即生效，交易执行器级凭据变更后建议重启一次内核以确保账户切换器「凭证已载」徽章同步翻绿。
+          安全：值只下行不回显，本地加密持久化保存（仅属主可读）；PolyBolt 钱包私钥保存后热加载立即生效，交易执行器级凭据变更后建议重启一次内核以确保账户切换器「凭证已载」徽章同步翻绿。
         </p>
       </div>
     </Card>

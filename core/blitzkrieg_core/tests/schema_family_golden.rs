@@ -427,6 +427,7 @@ fn family_18_account_view() {
         trading_enabled: true,
         strategies: vec!["mad_dog".into()],
         rounds: vec![900],
+        assets: Vec::new(),
         open_positions: 2,
         day_realized_usd: d("1.25"),
         // 现金真值锚点（操作员裁决 2026-11-08）：累计 Seed 入金。
@@ -441,7 +442,7 @@ fn family_18_account_view() {
     // exists to prevent.
     assert_eq!(
         wire(&v),
-        r#"{"id":"acc-1","name":"main","marketType":"prediction","status":"active","balance":100.0,"available":95.0,"reserved":5.0,"credentialsLoaded":true,"venue":"polymarket","tradingEnabled":true,"strategies":["mad_dog"],"rounds":[900],"openPositions":2,"dayRealizedUsd":1.25,"seededTotal":100.0,"equity":100.0,"updatedAtMs":1760000000000}"#
+        r#"{"id":"acc-1","name":"main","marketType":"prediction","status":"active","balance":100.0,"available":95.0,"reserved":5.0,"credentialsLoaded":true,"venue":"polymarket","tradingEnabled":true,"strategies":["mad_dog"],"rounds":[900],"assets":[],"openPositions":2,"dayRealizedUsd":1.25,"seededTotal":100.0,"equity":100.0,"updatedAtMs":1760000000000}"#
     );
 }
 

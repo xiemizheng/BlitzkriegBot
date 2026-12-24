@@ -159,6 +159,7 @@ mod bin_support;
 #[cfg(test)]
 mod bin_tests;
 mod notify_loader;
+mod saas_runtime;
 
 // The boot layer's default-path helpers, re-exported from the lib's own
 // modules (`crate::position_db` / `crate::strategy_state`) so the bin and
@@ -1004,6 +1005,14 @@ async fn async_main(
         // A replay never writes (or replays) the durable cash journals — the
         // corpus is the only input, the report the only output.
         cfg.ledger_journal_dir = None;
+        // Resolve the active panel exit & stop-loss policy automatically from
+        // the SQLite store (falling back to panel factory defaults when absent),
+        // keeping explicit CLI --exit-* / --min-time-left flags as run-local overrides.
+        resolve_backtest_exit_policy(
+            &mut cfg,
+            args.cli_min_time_left,
+            &blitzkrieg_core::db::default_db_path(),
+        );
         // Maker-rebate model: the replay declares it where the money is booked
         // (same posture as `fee_schedule_replay`), so every MAKER fill the
         // replay settles earns the modeled pool share.
@@ -1375,6 +1384,40 @@ async fn async_main(
         .filter(|s| !s.is_empty())
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(blitzkrieg_core::sre::DEFAULT_WATCHDOG_TIMEOUT_SECS);
+    // Boot-time deprecation notice for operational/per-account env vars that now
+    // live in SQLite `account_settings` and are editable in the WebUI Settings page.
+    let legacy_operational_env: Vec<&'static str> = [
+        "BK_MAX_SLIPPAGE_TOLERANCE",
+        "POLYMARKET_CLOSE_ONLY",
+        "BK_ENTRY_MAKER_TIMEOUT_MS",
+        "BK_MAX_ORDERBOOK_STALE_MS",
+        "BK_RECONCILE_INTERVAL_SECS",
+        "BK_RECONCILE_DRIFT_PCT",
+        "BK_RECONCILE_DRIFT_USD",
+    ]
+    .into_iter()
+    .filter(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()))
+    .collect();
+    if !legacy_operational_env.is_empty() {
+        eprintln!(
+            "blitzkrieg-core: DEPRECATION NOTICE: operational/per-account env var(s) [{}] \
+             are read-only cold-boot fallbacks; configure per-account values in WebUI \
+             (SQLite account_settings) so they persist cleanly per account",
+            legacy_operational_env.join(", ")
+        );
+    }
+    let retired_asset_env: Vec<&'static str> = ["HFT_ASSETS", "BK_ASSETS"]
+        .into_iter()
+        .filter(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()))
+        .collect();
+    if !retired_asset_env.is_empty() {
+        eprintln!(
+            "blitzkrieg-core: RETIRED: asset env var(s) [{}] are ignored in serving mode — \
+             SQLite account_settings.trading_assets is the single source of truth; tick trading \
+             assets per account in WebUI",
+            retired_asset_env.join(", ")
+        );
+    }
     config.credential_vars = registry.credential_vars();
     // The labels travel with the durations (issue 648): the plugins'
     // declared `sec → label` vocabulary, so the readout renders exactly
@@ -1578,4 +1621,125 @@ async fn run_account_unfreeze(rest: &[String], default_socket: String) -> anyhow
     // Print the kernel's receipt verbatim (issue #1045: "输出内核回执原文").
     println!("{}", line.trim_end());
     Ok(())
+}
+
+/// Resolve the stop-loss and exit policy for an offline CLI `--backtest` run.
+///
+/// Automatically reads the panel's persisted `account_exit_policy` row from
+/// SQLite in read-only mode (for `display_account`, falling back to `default`),
+/// or falls back to `ExitConfig::default()` (the panel factory default) when no
+/// DB or row exists. Explicit CLI `--exit-*` and `--min-time-left` flags still
+/// take precedence for counterfactual A/B runs without mutating SQLite.
+pub(crate) fn resolve_backtest_exit_policy(
+    cfg: &mut CoreConfig,
+    cli_min_time_left: Option<i64>,
+    db_path: &std::path::Path,
+) {
+    match blitzkrieg_core::risk::account_store::load_panel_exit_policy_readonly(db_path) {
+        Ok(Some((account_id, mut panel_exit))) => {
+            cfg.positions.apply_cli_exit_overrides(&mut panel_exit);
+            if let Some(mtl) = cli_min_time_left {
+                panel_exit.min_time_left_sec = mtl;
+            }
+            eprintln!(
+                "blitzkrieg-core: backtest exit policy loaded from SQLite panel state \
+                 (account={account_id}, holder_stop={}%, stop_loss={}%, floor={}, ceiling={}, \
+                 hedge_exit={}, spot_flip={})",
+                panel_exit.holder_stop_pct,
+                panel_exit.stop_loss_pct,
+                panel_exit.floor_stop_price,
+                panel_exit.ceiling_tp_price,
+                panel_exit.hedge_exit_enabled,
+                panel_exit.stop_require_spot_flip,
+            );
+            cfg.positions.exit = panel_exit;
+            cfg.positions.account_exit.clear();
+        }
+        Ok(None) => {
+            cfg.positions.account_exit.clear();
+            let e = &cfg.positions.exit;
+            eprintln!(
+                "blitzkrieg-core: backtest exit policy using panel default \
+                 (holder_stop={}%, stop_loss={}%, floor={}, ceiling={}, \
+                 hedge_exit={}, spot_flip={})",
+                e.holder_stop_pct,
+                e.stop_loss_pct,
+                e.floor_stop_price,
+                e.ceiling_tp_price,
+                e.hedge_exit_enabled,
+                e.stop_require_spot_flip,
+            );
+        }
+        Err(err) => {
+            cfg.positions.account_exit.clear();
+            eprintln!(
+                "blitzkrieg-core: WARNING backtest failed to read SQLite panel exit policy \
+                 ({err}); falling back to panel default (holder_stop={}%)",
+                cfg.positions.exit.holder_stop_pct,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod backtest_exit_ssot_tests {
+    use super::resolve_backtest_exit_policy;
+    use blitzkrieg_core::exit_policy::ExitConfig;
+    use blitzkrieg_core::risk::account_store::AccountRiskDb;
+    use blitzkrieg_core::service::CoreConfig;
+    use rust_decimal_macros::dec;
+
+    #[test]
+    fn cli_backtest_loads_panel_exit_from_sqlite_and_honors_explicit_cli_overrides() {
+        let dir =
+            std::env::temp_dir().join(format!("bk-launcher-bt-exit-ssot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("blitzkrieg.sqlite");
+
+        let db = AccountRiskDb::open(&db_path).unwrap();
+        let panel_exit = ExitConfig {
+            holder_stop_pct: dec!(57),
+            stop_loss_pct: dec!(16),
+            floor_stop_price: dec!(0.18),
+            min_time_left_sec: 120,
+            ..Default::default()
+        };
+        db.save_exit("default", &panel_exit).unwrap();
+        drop(db);
+
+        // No CLI flags -> exact panel SQLite row wins.
+        let mut cfg = CoreConfig::default();
+        resolve_backtest_exit_policy(&mut cfg, None, &db_path);
+        assert_eq!(cfg.positions.exit.holder_stop_pct, dec!(57));
+        assert_eq!(cfg.positions.exit.stop_loss_pct, dec!(16));
+        assert_eq!(cfg.positions.exit.floor_stop_price, dec!(0.18));
+        assert_eq!(cfg.positions.exit.min_time_left_sec, 120);
+
+        // Explicit CLI override -> overrides only the flagged fields, preserves panel rest.
+        let mut cfg_override = CoreConfig::default();
+        cfg_override.positions.cli_exit_stop_loss_pct = Some(dec!(9));
+        resolve_backtest_exit_policy(&mut cfg_override, Some(45), &db_path);
+        assert_eq!(cfg_override.positions.exit.holder_stop_pct, dec!(57));
+        assert_eq!(cfg_override.positions.exit.stop_loss_pct, dec!(9));
+        assert_eq!(cfg_override.positions.exit.min_time_left_sec, 45);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_backtest_falls_back_to_panel_default_when_db_missing() {
+        let dir =
+            std::env::temp_dir().join(format!("bk-launcher-bt-exit-absent-{}", std::process::id()));
+        let db_path = dir.join("missing.sqlite");
+        let mut cfg = CoreConfig::default();
+        resolve_backtest_exit_policy(&mut cfg, None, &db_path);
+        let default_exit = ExitConfig::default();
+        assert_eq!(
+            cfg.positions.exit.holder_stop_pct,
+            default_exit.holder_stop_pct
+        );
+        assert_eq!(cfg.positions.exit.stop_loss_pct, default_exit.stop_loss_pct);
+        assert!(!db_path.exists());
+    }
 }

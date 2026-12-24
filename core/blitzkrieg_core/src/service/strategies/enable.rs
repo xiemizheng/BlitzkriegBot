@@ -8,6 +8,24 @@ use blitzkrieg_market_api::net::now_ms;
 
 use super::Core;
 
+/// Feature flag for Smart Routing resident-VM soft-gating (`BK_ROUTE_SOFT_GATE`).
+/// Default ON: Smart Routing toggles `route_admitted` in RAM without destroying
+/// strategy VMs or re-reading disk. Set `BK_ROUTE_SOFT_GATE=0`/`false`/`off`
+/// to roll back to legacy scope teardown/rebuild.
+pub fn route_soft_gate_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("BK_ROUTE_SOFT_GATE")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "0" | "false" | "off"
+        )
+    })
+}
+
 impl Core {
     pub fn strategy_names(&self) -> Vec<String> {
         let mut names = self
@@ -93,6 +111,42 @@ impl Core {
                     error = %e,
                     "strategy state mirror NOT written after a global toggle — the \
                      running enabled-set and the next boot's replay have diverged; \
+                     SQLite account_settings.strategies remains the authority"
+                );
+            }
+        }
+        ok
+    }
+
+    pub fn set_strategy_route_admitted(&mut self, name: &str, admitted: bool) -> bool {
+        if admitted && self.lifecycle_registry.is_blocked_by_graveyard(name) {
+            tracing::warn!(
+                target: "risk",
+                strategy = %name,
+                "lifecycle_strategy_retired: refusing to route-admit retired strategy"
+            );
+            return false;
+        }
+        let ok = self
+            .engine
+            .as_mut()
+            .map(|e| e.set_strategy_route_admitted(name, admitted))
+            .unwrap_or(false);
+        if ok {
+            if admitted && crate::lifecycle_gate::is_mined_strategy(name) {
+                self.lifecycle_registry.admit(name);
+            }
+            self.rewire_hot_params(now_ms());
+            if let Some(path) = &self.config.strategy_state_path
+                && let Err(e) = crate::strategy_state::save(
+                    std::path::Path::new(path),
+                    &self.enabled_strategy_names(),
+                )
+            {
+                tracing::error!(
+                    path = %path,
+                    error = %e,
+                    "strategy state mirror NOT written after route soft-gate — \
                      SQLite account_settings.strategies remains the authority"
                 );
             }
@@ -537,14 +591,13 @@ impl Core {
             .is_some();
         let base_pool: Vec<String> = self
             .spot_panic_guard
-            .smart_route_target_pool(now_ms)
+            .smart_route_active_pool(now_ms)
             .into_iter()
             .filter(|s| {
-                installed.contains(*s)
+                installed.contains(s)
                     && self.compatibility_refusal(s).is_none()
                     && !is_market_making(s)
             })
-            .map(|s| s.to_string())
             .collect();
         let mut filtered_strategies: Vec<AutoRouteFilteredStrategy> = Vec::new();
         let mut target: Vec<String> = if cliff_sleeping {
@@ -572,6 +625,9 @@ impl Core {
                     && strat != "mined_mid_spot_accel"
                     && !is_market_making(strat)
                     && self.compatibility_refusal(strat).is_none()
+                    && self
+                        .spot_panic_guard
+                        .is_strategy_allowed_in_current_pattern(strat)
                     && !target.iter().any(|t| t == strat)
                 {
                     target.push(strat.clone());
@@ -595,9 +651,9 @@ impl Core {
         if !is_unsure && !cliff_sleeping {
             const ROUTING_EV_WINDOW_SECS: i64 = 86_400;
             let variants = self.shadow_evolution_variants_window(ROUTING_EV_WINDOW_SECS, now_ms);
-            let eligible_pool: std::collections::HashSet<&str> = self
+            let eligible_pool: std::collections::HashSet<String> = self
                 .spot_panic_guard
-                .smart_route_target_pool(now_ms)
+                .smart_route_active_pool(now_ms)
                 .into_iter()
                 .collect();
             // `(samples, pf, total_pnl_usd, expectancy_lcb_positive)`
@@ -858,9 +914,16 @@ impl Core {
                             disabled.push(s.clone());
                         }
                     }
-                    match self
-                        .set_account_strategies_persisting(&acct_id, next, actor, &reason, now_ms)
-                    {
+                    let sync_res = if route_soft_gate_enabled() {
+                        self.set_account_strategies_soft_gated(
+                            &acct_id, next, actor, &reason, now_ms,
+                        )
+                    } else {
+                        self.set_account_strategies_persisting(
+                            &acct_id, next, actor, &reason, now_ms,
+                        )
+                    };
+                    match sync_res {
                         Ok(kept) => {
                             for k in kept {
                                 if !kept_exits_only.contains(&k) {
@@ -888,7 +951,10 @@ impl Core {
             };
         }
 
-        // 2. Fallback for DB-less in-memory unit tests: sync engine toggles.
+        // 2. Fallback for DB-less in-memory unit tests and offline backtests:
+        // soft-gate resident scopes when enabled so Lua VMs keep warm spot/mid
+        // history across pattern flips.
+        let use_soft_gate = route_soft_gate_enabled();
         let before_enabled: std::collections::HashSet<String> =
             self.enabled_strategy_names().into_iter().collect();
         let mut enabled = Vec::new();
@@ -899,7 +965,16 @@ impl Core {
             }
             let want = target_set.contains(name.as_str());
             let was = before_enabled.contains(name);
-            if want != was && self.set_strategy_enabled(name, want) {
+            let applied = if want != was {
+                if use_soft_gate {
+                    self.set_strategy_route_admitted(name, want)
+                } else {
+                    self.set_strategy_enabled(name, want)
+                }
+            } else {
+                false
+            };
+            if applied {
                 if want {
                     enabled.push(name.clone());
                 } else {
@@ -1230,8 +1305,8 @@ mod auto_route_tests {
 
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let strategies_root = manifest_dir.join("../../user_layer/strategies_lua");
-        let normal_dir = strategies_root.join("ask_exhaustion_5m_maker");
-        let alt_dir = strategies_root.join("obi_pressure_5m_maker");
+        let normal_dir = strategies_root.join("elevated_vol_breakout_maker");
+        let alt_dir = strategies_root.join("mined_panic_flight_winner_g1_1");
         assert!(
             normal_dir.is_dir() && alt_dir.is_dir(),
             "expected strategy packages under {}",
@@ -1261,16 +1336,24 @@ mod auto_route_tests {
         );
 
         let default_id = AccountId::from("default");
-        // 1. Switch to alt-only: drops `ask_exhaustion_5m_maker` and rewires overrides.
-        core.rebuild_account_scopes(&default_id, &["obi_pressure_5m_maker".to_string()], &[]);
-        // 2. Recover to `ask_exhaustion_5m_maker`: re-instantiates from disk;
+        // 1. Switch to alt-only: drops `elevated_vol_breakout_maker` and rewires overrides.
+        core.rebuild_account_scopes(
+            &default_id,
+            &["mined_panic_flight_winner_g1_1".to_string()],
+            &[],
+        );
+        // 2. Recover to `elevated_vol_breakout_maker`: re-instantiates from disk;
         //    `rebuild_account_scopes` MUST rewire `holder_stop_overrides`.
-        core.rebuild_account_scopes(&default_id, &["ask_exhaustion_5m_maker".to_string()], &[]);
+        core.rebuild_account_scopes(
+            &default_id,
+            &["elevated_vol_breakout_maker".to_string()],
+            &[],
+        );
 
         let t0 = 1_796_467_600_000i64;
         let pos = core.positions.open(
             OpenParams {
-                strategy: "ask_exhaustion_5m_maker".to_string(),
+                strategy: "elevated_vol_breakout_maker".to_string(),
                 asset: "ETH".to_string(),
                 direction: SignalDirection::Up,
                 token_id: "tok-eth-up".to_string(),
@@ -1346,7 +1429,10 @@ mod auto_route_tests {
         cfg.install_engine(&mut core).expect("engine install");
         {
             let engine = core.engine.as_mut().expect("engine installed");
-            for name in ["ask_exhaustion_5m_maker", "obi_pressure_5m_maker"] {
+            for name in [
+                "elevated_vol_breakout_maker",
+                "mined_panic_flight_winner_g1_1",
+            ] {
                 engine
                     .register_user_strategy(Box::new(DummyStrategy { name }), "test".to_string())
                     .expect("register strategy");
@@ -1358,7 +1444,7 @@ mod auto_route_tests {
             core.positions
                 .push_closed_for_test(crate::position::ClosedPosition {
                     id: format!("hft-bleed-{i}"),
-                    strategy: "obi_pressure_5m_maker".to_string(),
+                    strategy: "mined_panic_flight_winner_g1_1".to_string(),
                     asset: "XRP".to_string(),
                     direction: crate::model::SignalDirection::Up,
                     token_id: format!("tok-{i}"),
@@ -1400,12 +1486,12 @@ mod auto_route_tests {
         assert!(
             preview
                 .target_strategies
-                .contains(&"ask_exhaustion_5m_maker".to_string())
+                .contains(&"elevated_vol_breakout_maker".to_string())
         );
         assert!(
             preview
                 .target_strategies
-                .contains(&"obi_pressure_5m_maker".to_string())
+                .contains(&"mined_panic_flight_winner_g1_1".to_string())
         );
         assert!(preview.filtered_strategies.is_empty());
     }
@@ -1481,7 +1567,10 @@ mod auto_route_tests {
         cfg.install_engine(&mut core).expect("engine install");
         {
             let engine = core.engine.as_mut().expect("engine installed");
-            for name in ["ask_exhaustion_5m_maker", "obi_pressure_5m_maker"] {
+            for name in [
+                "elevated_vol_breakout_maker",
+                "mined_panic_flight_winner_g1_1",
+            ] {
                 engine
                     .register_user_strategy(Box::new(DummyStrategy { name }), "test".to_string())
                     .expect("register strategy");
@@ -1489,7 +1578,7 @@ mod auto_route_tests {
         }
         let t0 = 1_700_000_000_000_i64;
         core.lifecycle_registry.set_operator_override(
-            "ask_exhaustion_5m_maker",
+            "elevated_vol_breakout_maker",
             crate::lifecycle_gate::OperatorGateOverride {
                 force_retire: true,
                 reason: Some("test_retired".to_string()),
@@ -1497,22 +1586,19 @@ mod auto_route_tests {
             },
         );
         core.lifecycle_registry
-            .evaluate_and_apply("ask_exhaustion_5m_maker", &[], t0);
+            .evaluate_and_apply("elevated_vol_breakout_maker", &[], t0);
         core.toxic_paused_until_ms
-            .insert("obi_pressure_5m_maker".to_string(), t0 + 45_000);
+            .insert("mined_panic_flight_winner_g1_1".to_string(), t0 + 45_000);
 
         let preview = core.preview_auto_route(t0);
         assert!(preview.target_strategies.is_empty());
         assert!(preview.all_filtered_out);
         assert!(preview.filtered_strategies.iter().any(|f| {
-            f.strategy == "ask_exhaustion_5m_maker" && f.reason == "lifecycle_retired"
+            f.strategy == "elevated_vol_breakout_maker" && f.reason == "lifecycle_retired"
         }));
-        assert!(
-            preview
-                .filtered_strategies
-                .iter()
-                .any(|f| { f.strategy == "obi_pressure_5m_maker" && f.reason == "toxic_paused" })
-        );
+        assert!(preview.filtered_strategies.iter().any(|f| {
+            f.strategy == "mined_panic_flight_winner_g1_1" && f.reason == "toxic_paused"
+        }));
 
         // Clear retired + toxic states: 24h losing trades alone must NOT trigger
         // negative_ev_demoted in Auto-Route (lifecycle/graveyard owns strategy retirement).
@@ -1524,7 +1610,7 @@ mod auto_route_tests {
             core.positions
                 .push_closed_for_test(crate::position::ClosedPosition {
                     id: format!("c-diag-{i}"),
-                    strategy: "obi_pressure_5m_maker".to_string(),
+                    strategy: "mined_panic_flight_winner_g1_1".to_string(),
                     asset: "BTC".to_string(),
                     direction: crate::model::SignalDirection::Up,
                     token_id: format!("tok-d-{i}"),
@@ -1562,12 +1648,12 @@ mod auto_route_tests {
         assert!(
             preview2
                 .target_strategies
-                .contains(&"ask_exhaustion_5m_maker".to_string())
+                .contains(&"elevated_vol_breakout_maker".to_string())
         );
         assert!(
             preview2
                 .target_strategies
-                .contains(&"obi_pressure_5m_maker".to_string())
+                .contains(&"mined_panic_flight_winner_g1_1".to_string())
         );
         assert!(preview2.filtered_strategies.is_empty());
     }

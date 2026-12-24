@@ -27,6 +27,7 @@ impl Engine {
             blocked_timing_total: 0,
             blocked_momentum_total: 0,
             blocked_window_total: 0,
+            funnel: EngineFunnelStats::default(),
             gate_tally: HashMap::new(),
             gate_tally_acc: HashMap::new(),
             hot_params: None,
@@ -412,6 +413,14 @@ impl Engine {
         self.strategies
             .iter()
             .any(|s| s.account_id == account && s.strategy.name() == strategy && s.exits_only)
+    }
+
+    /// Whether THIS (strategy, account) instance is soft-gated off by Smart
+    /// Routing (applies to all scopes including `default`).
+    pub(super) fn scope_route_paused(&self, strategy: &str, account: &str) -> bool {
+        self.strategies
+            .iter()
+            .any(|s| s.account_id == account && s.strategy.name() == strategy && !s.route_admitted)
     }
 
     /// Whether a scope's venue binding admits a token: unbound admits
@@ -1179,6 +1188,7 @@ impl Engine {
                     kept.extend(markets);
                     self.scanner.set_markets(kept);
                 }
+                self.prune_inactive_klines(now_ms);
                 // Seed trend with current mids so confirmation starts immediately.
                 let now = now_ms;
                 let tokens: Vec<String> = self
@@ -1323,6 +1333,32 @@ impl Engine {
         self.klines.stats()
     }
 
+    /// Evict expired, unprotected symbols from the K-line aggregator while
+    /// preserving active scanner markets, open positions, pending orders, and
+    /// spot assets.
+    fn prune_inactive_klines(&mut self, now_ms: i64) {
+        const KLINE_IDLE_TTL_MS: i64 = 30 * 60 * 1000;
+        let mut protected: HashSet<&str> = HashSet::new();
+        for m in self.scanner.markets() {
+            protected.insert(m.up_token_id.as_str());
+            protected.insert(m.down_token_id.as_str());
+        }
+        for p in &self.positions_view {
+            protected.insert(p.token_id.as_str());
+        }
+        for (_, tok) in &self.pending_tokens {
+            protected.insert(tok.as_str());
+        }
+        for (_, tok) in &self.hedge_pending_tokens {
+            protected.insert(tok.as_str());
+        }
+        for asset in self.spot.keys() {
+            protected.insert(asset.as_str());
+        }
+        self.klines
+            .evict_inactive(&protected, Some(KLINE_IDLE_TTL_MS), now_ms);
+    }
+
     /// Collect trend breaks from every strategy (each break is cancelled once).
     ///
     /// Every hosted strategy is DRAINED, but only the enabled ones contribute. The
@@ -1456,6 +1492,8 @@ impl Engine {
             } else {
                 self.unified_mappings.values().cloned().collect()
             };
+        self.funnel.eval_cycles += 1;
+        let mut active_called = 0u64;
         {
             let fresh = |token: &str| {
                 fresh_book(&self.books, token, now_ms, self.cfg.max_orderbook_stale_ms)
@@ -1507,6 +1545,13 @@ impl Engine {
                                 .cloned(),
                         );
                     }
+                    // When soft-gated off by Smart Routing and flat, skip
+                    // `find_candidates` so one-shot per-round Lua counters are
+                    // not prematurely consumed, while the VM stays resident
+                    // and warm via `on_book`/`on_spot`/`on_round`.
+                    if !s.route_admitted && held_buf.is_empty() {
+                        continue;
+                    }
                     pair_buf.clear();
                     if !self.pair_views_snapshot.is_empty() {
                         let strat_name = s.strategy.name();
@@ -1548,10 +1593,37 @@ impl Engine {
                         .with_positions(&held_buf)
                         .with_unified_events(&unified_snapshot)
                         .with_pair_views(&pair_buf);
-                    candidates.extend(s.strategy.find_candidates(&ctx));
-                    exit_intents.extend(s.strategy.take_exit_intents());
+                    let strat_cands = s.strategy.find_candidates(&ctx);
+                    let strat_exits = s.strategy.take_exit_intents();
+                    if s.route_admitted {
+                        active_called += 1;
+                        let cand_cnt = strat_cands.len() as u64;
+                        let exit_cnt = strat_exits.len() as u64;
+                        self.funnel.strategy_calls += 1;
+                        self.funnel.raw_candidates += cand_cnt;
+                        let strat_name = s.strategy.name();
+                        if let Some(entry) = self.funnel.by_strategy.get_mut(strat_name) {
+                            entry.calls += 1;
+                            entry.raw_candidates += cand_cnt;
+                            entry.exit_intents += exit_cnt;
+                        } else {
+                            self.funnel.by_strategy.insert(
+                                strat_name.to_string(),
+                                StrategyEvalFunnel {
+                                    calls: 1,
+                                    raw_candidates: cand_cnt,
+                                    exit_intents: exit_cnt,
+                                },
+                            );
+                        }
+                        candidates.extend(strat_cands);
+                    }
+                    exit_intents.extend(strat_exits);
                 }
             }
+        }
+        if active_called == 0 {
+            self.funnel.zero_active_strategy_cycles += 1;
         }
         // Stage candidates and skip cloning when the candidate set is unchanged.
         self.candidates_stable = self.last_candidates == candidates;

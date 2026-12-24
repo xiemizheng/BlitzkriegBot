@@ -404,6 +404,53 @@ export interface AccountRoundsSetResult {
   error?: string
 }
 
+/** `account.assets.set` 回执（SQLite 为唯一来源，至少选 1 个币对）。 */
+export interface AccountAssetsSetResult {
+  accountId: string
+  assets: string[]
+  persisted: boolean
+  atMs: number
+  actor: string
+  reason?: string
+  note: string
+  error?: string
+}
+
+export interface AccountRuntimeSettingsDoc {
+  accountId: string
+  maxSlippageTolerance: string
+  closeOnly: boolean
+  entryMakerTimeoutMs: number
+  maxOrderbookStaleMs: number
+  reconcileIntervalSecs: number
+  reconcileDriftPct: string
+  reconcileDriftUsd: string
+  persisted: boolean
+  error?: string
+}
+
+export interface AccountRuntimeSettingsSetBody {
+  accountId?: string
+  maxSlippageTolerance?: string
+  closeOnly?: boolean
+  entryMakerTimeoutMs?: number
+  maxOrderbookStaleMs?: number
+  reconcileIntervalSecs?: number
+  reconcileDriftPct?: string
+  reconcileDriftUsd?: string
+  reason?: string
+}
+
+export interface AccountRuntimeSettingsSetResult {
+  settings: AccountRuntimeSettingsDoc
+  persisted: boolean
+  atMs: number
+  actor: string
+  reason?: string
+  note: string
+  error?: string
+}
+
 export const accountsApi = {
   /**
    * 钱包现金流水卡的读路径（`account.journal`，#511，只读）：一个账户的
@@ -568,6 +615,15 @@ export const accountsApi = {
       body: JSON.stringify(body),
     }),
   /**
+   * 账户订阅交易币对集写（`account.assets.set`）：`assets` 为非空大写币种数组，
+   * 持久化至 SQLite `account_settings.trading_assets`（唯一真相源）。
+   */
+  accountAssetsSet: (body: { accountId: string; assets: string[]; reason?: string }) =>
+    request<AccountAssetsSetResult>('/account-assets/set', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  /**
    * 扩展插件启停写（`extension.enable` / `extension.disable`，#485 网关路由已存在）：
    * body 即 `{name, enabled}` 逐字转发，交给内核的 extension.enable / extension.disable。
    * 内核运行 on_load/on_unload 并回答 `{name, enabled}`，或命名失败原因。
@@ -588,6 +644,15 @@ export const accountsApi = {
    */
   marketPluginSet: (body: { name?: string; reset?: boolean; reason?: string }) =>
     request<MarketPluginSetDoc>('/market-plugin/set', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  accountRuntimeSettingsGet: (params?: { accountId?: string }) =>
+    request<AccountRuntimeSettingsDoc>('/account-runtime-settings', {}, {
+      accountId: params?.accountId,
+    }),
+  accountRuntimeSettingsSet: (body: AccountRuntimeSettingsSetBody) =>
+    request<AccountRuntimeSettingsSetResult>('/account-runtime-settings/set', {
       method: 'POST',
       body: JSON.stringify(body),
     }),
