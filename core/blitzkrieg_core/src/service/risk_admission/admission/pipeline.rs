@@ -172,7 +172,7 @@ impl Core {
         req: &OrderRequest,
         now_ms: i64,
     ) -> CoreResult<()> {
-        if self.config.mode.readonly() {
+        if !self.policies.admission.execution_enabled {
             return Err(CoreError::new(
                 CoreErrorCode::ReadOnlyNoExecution,
                 "read-only core refuses execution: no order is registered, no \
@@ -601,17 +601,17 @@ impl Core {
             return Ok(None);
         }
         let mut fv_prob_for_calib: Option<Decimal> = None;
-        // A failing accounting audit blocks NEW entries for the affected
-        // account (issue #189, multi-account audit fix). Exits (SELL) are
-        // never blocked so a drifted ledger never traps a position.
-        self.audit_entry_gate_for(&req.account_id)?;
         // Market-Making Phase 0 shadow-only fail-closed gate: block opening
         // BUY entries for `StrategyCategory::MarketMaking` strategies (e.g.
         // `passive_market_maker`) on live cores and engine-driven dry cores
         // until Slow-MM live entries are explicitly unlocked. Exits/closes
         // and historical replay backtests are never blocked here.
         if !crate::risk::is_close_intent(&req.internal_key)
-            && (self.config.mode == Mode::Live || self.engine.is_some())
+            && (self
+                .policies
+                .admission
+                .enforce_mm_shadow_gate_without_engine
+                || self.engine.is_some())
         {
             self.check_market_making_live_gate(req)?;
         }
@@ -626,7 +626,7 @@ impl Core {
         // resting ask or the best ask is strictly above a Taker BUY limit,
         // a FAK/FOK order has zero executable counterparty — reject locally
         // without burning an API round-trip or triggering rejection storms.
-        if self.config.mode == Mode::Live
+        if self.policies.admission.enforce_taker_liquidity_preflight
             && req.mode == FillPolicy::Taker
             && let Some(book) = self.books.get(&req.token_id)
         {
@@ -966,7 +966,23 @@ impl Core {
                 (0, 0, 0)
             };
         let base_same_dir_cap = self.config.positions.max_same_direction_per_round;
-        let defensive_round_cap = self.spot_panic_guard.is_enabled()
+        let today_idx = crate::position::utc_day_index(now_ms);
+        let account_day_realized: Decimal = self
+            .positions
+            .closed_positions()
+            .iter()
+            .filter(|c| {
+                c.account_id == req.account_id
+                    && crate::position::utc_day_index(c.exited_at_ms) == today_idx
+            })
+            .map(|c| c.net_pnl_usd)
+            .sum();
+        let small_account = self
+            .accounts
+            .ledger_of(&req.account_id)
+            .ok()
+            .is_some_and(|l| l.balance() > Decimal::ZERO && l.balance() < Decimal::from(200));
+        let defensive_round_cap = (self.spot_panic_guard.is_enabled()
             && self.spot_panic_guard.auto_route_enabled()
             && (self.spot_panic_guard.is_elevated()
                 || self.spot_panic_guard.market_pattern().is_defensive()
@@ -974,7 +990,9 @@ impl Core {
                     == crate::spot_panic::MarketPattern::Divergence
                 || self.spot_panic_guard.pattern_size_weight()
                     <= crate::spot_panic::HIGH_VOL_WEIGHT_CAP
-                || recent_loss_streak >= 1);
+                || recent_loss_streak >= 1))
+            || account_day_realized < Decimal::ZERO
+            || small_account;
         let same_dir_cap = if base_same_dir_cap > 1 && defensive_round_cap {
             1
         } else {
@@ -1438,7 +1456,7 @@ impl Core {
         // sell is guaranteed to be rejected by the venue with no counterparty.
         // Reject locally with WouldCross so we neither spam the CLOB nor trap
         // a protective stop-loss inside a multi-second venue backoff.
-        if self.config.mode == Mode::Live
+        if self.policies.admission.enforce_taker_liquidity_preflight
             && req.side == Side::Sell
             && req.mode == FillPolicy::Taker
             && let Some(book) = self.books.get(&req.token_id)

@@ -98,8 +98,7 @@ impl Core {
     ) -> CoreResult<(OrderId, OrderStatus)> {
         self.align_order_size_for_venue(&mut req)?;
         if req.side == Side::Buy {
-            // Same entry gate as `place`, plus maintenance-window guard.
-            self.audit_entry_gate()?;
+            // Maintenance-window entry guard.
             self.refuse_maintenance_entry(&req, now_ms)?;
         }
         // The #202 equity-relative cap is a percentage of the account as it is
@@ -357,10 +356,20 @@ impl Core {
                 )
             });
             // Stamp the venue's own refusal text onto the row BEFORE
-            // emit_order so the journalled snapshot already names WHY (issue
-            // #930): a REJECTED line with no reason made every audit a grep
-            // across risk-state streak files.
-            self.ome.mark_rejected_with_reason(id, &e.message, now_ms)?;
+            // emit_order so the journalled snapshot already names WHY: when the
+            // adapter wrapped the raw venue text behind a generic message
+            // ("venue request failed"), surface the structured code + redacted
+            // raw reason instead of hiding why Polymarket rejected the order.
+            let display_reason = match e.raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) if e.message == "venue request failed" => {
+                    let clean = blitzkrieg_market_api::net::redact_secrets(raw);
+                    let clipped: String = clean.chars().take(220).collect();
+                    format!("{:?}: {clipped}", e.code)
+                }
+                _ => e.message.clone(),
+            };
+            self.ome
+                .mark_rejected_with_reason(id, &display_reason, now_ms)?;
             self.emit_order(id);
             // A `maker_then_taker` entry whose maker leg cannot even REST
             // (post-only would cross the book) never gets a turn to escalate
@@ -728,7 +737,7 @@ impl Core {
         // `order.size` and emits `LateFill { overfill: true }`; book the
         // uncapped excess shares into PositionManager + cash ledger so real
         // on-chain inventory is never stranded outside stop-loss or redemption.
-        let live_overfill_delta = if !self.config.mode.settles_locally()
+        let live_overfill_delta = if self.policies.execution.book_venue_overfill
             && fill_side == Side::Buy
             && fill_status != FillStatus::Failed
             && outcome.late_fill.as_ref().is_some_and(|l| l.overfill)
@@ -1198,7 +1207,9 @@ impl Core {
         // In Live mode, persist positions synchronously after every fill so a
         // crash/OOM right after `AppliedFillLog` sync-write cannot leave the
         // trade_key recorded on disk without the corresponding position.
-        if !self.config.mode.settles_locally() {
+        if self.policies.persistence.position_durability
+            == crate::service::policies::PositionDurability::SyncAfterFill
+        {
             self.persist_positions_sync();
         }
         self.emit_fill(d);
@@ -1416,13 +1427,11 @@ impl Core {
                             return;
                         }
                         match left {
-                            // Sub-grid remainder: nothing sellable is left, so the
-                            // position is done — it must close, or it would sit on
-                            // the books forever with an untradeable stub of shares.
-                            Some(left)
-                                if left <= Decimal::ZERO
-                                    || crate::position::floor_to_grid(left) == Decimal::ZERO =>
-                            {
+                            // Sub-unit remainder (< 1 share): nothing sellable
+                            // under the unified integer-share rule (DRY & LIVE),
+                            // so close the position cleanly instead of leaving an
+                            // untradeable stub of shares on the books.
+                            Some(left) if left < Decimal::ONE => {
                                 let reason =
                                     self.take_exit_reason(token).unwrap_or(ExitReason::Manual);
                                 let was_maker = d.role.is_maker();
@@ -1436,9 +1445,18 @@ impl Core {
                                         d.account_id.as_str(),
                                     ),
                                 );
+                                // When `left > 0` (unsellable sub-1-share dust), pass
+                                // `Decimal::ZERO` as the dust valuation so `close()` does
+                                // not credit imaginary proceeds or dust fees for shares
+                                // that received zero cash, preserving `balance == seed + net`.
+                                let close_px = if left > Decimal::ZERO {
+                                    Decimal::ZERO
+                                } else {
+                                    px
+                                };
                                 if let Some(closed) = self
                                     .positions
-                                    .close(&id, px, reason, was_maker, now_ms, "venue")
+                                    .close(&id, close_px, reason, was_maker, now_ms, "venue")
                                 {
                                     if let Some(restored) = pre_exit {
                                         self.push_close_credential(

@@ -310,31 +310,21 @@ impl Core {
         ))
     }
 
-    /// Align order size to integer shares for venues whose executors truncate
-    /// fractional shares before submission, preventing reservation/fill drift.
+    /// Align order size to whole integer shares across BOTH DRY and LIVE
+    /// modes (zero fractional shares permitted, zero DRY/LIVE divergence),
+    /// preventing fractional-lot venue rejections and reservation/fill drift.
     pub(crate) fn align_order_size_for_venue(&self, req: &mut OrderRequest) -> CoreResult<()> {
-        let exec_venue = self.execution_venue_of(req.account_id.as_str(), &req.token_id);
-        let venue = if !exec_venue.is_empty() {
-            exec_venue
-        } else {
-            self.accounts
-                .account(&req.account_id)
-                .map(|a| a.venue.clone())
-                .unwrap_or_default()
-        };
-        if matches!(venue.as_str(), "polysimulator" | "kalshi") {
-            let truncated = req.size.trunc();
-            if truncated < Decimal::ONE {
-                return Err(CoreError::new(
-                    CoreErrorCode::InvalidParams,
-                    format!(
-                        "order size {} rounds to zero on integer-share venue {venue}",
-                        req.size
-                    ),
-                ));
-            }
-            req.size = truncated;
+        let truncated = req.size.trunc();
+        if truncated < Decimal::ONE {
+            return Err(CoreError::new(
+                CoreErrorCode::InvalidParams,
+                format!(
+                    "order size {} rounds to zero under integer-share rule",
+                    req.size
+                ),
+            ));
         }
+        req.size = truncated;
         Ok(())
     }
 
@@ -598,7 +588,42 @@ impl Core {
                 .insert((req_account_str.clone(), req_token.clone()), pred_prob);
         }
         self.emit_order(&id);
-        if !self.config.mode.settles_locally() {
+        if !self.replay_sched()
+            && rejection.is_none()
+            && status != OrderStatus::Rejected
+            && let Some(order) = self.ome.get(&id).cloned()
+        {
+            let side_label = match order.side {
+                Side::Buy => "买入",
+                Side::Sell => "卖出",
+            };
+            let notional = (order.price * order.size).round_dp(2);
+            let venue = self
+                .accounts
+                .account(&order.account_id)
+                .map(|a| a.venue.clone())
+                .filter(|v| !v.is_empty());
+            let dir_upper = order.direction.to_ascii_uppercase();
+            self.emit_alert(blitzkrieg_market_api::SystemAlertEvent {
+                level: blitzkrieg_market_api::AlertLevel::Warn,
+                event_type: blitzkrieg_market_api::AlertEventType::OrderPlaced,
+                account_id: Some(order.account_id.as_str().to_string()),
+                venue,
+                message: format!(
+                    "{side_label} {} {} | 策略: {} | 价格: ${} × {} 股 (约 ${}) | 模式: {:?} | 状态: {:?}",
+                    order.asset,
+                    dir_upper,
+                    order.strategy,
+                    order.price.round_dp(4),
+                    order.size.round_dp(2),
+                    notional,
+                    order.mode,
+                    status,
+                ),
+                timestamp_ms: now_ms,
+            });
+        }
+        if self.policies.execution.wakes_external_executor() {
             self.order_activity_notify.notify_waiters();
         }
         let outcome = PlaceOutcome {

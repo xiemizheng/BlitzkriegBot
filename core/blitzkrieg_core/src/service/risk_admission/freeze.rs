@@ -208,9 +208,6 @@ pub(crate) enum GateReason {
     AccountBreaker,
     /// 日内亏损熔断：UTC 日边界自动到期，无需操作。
     DailyLoss,
-    /// 内核对账失败停机（真实负偏差/结构性异常）：显式挂入账户冻结门，
-    /// 杜绝“未显示冻结却静默拒单”的幽灵冻结；对账恢复或操作员解冻后清除。
-    AuditHalt,
     /// 持久化落盘故障（账本/订单/成交幂等日志写入失败）：显式挂入账户冻结门。
     PersistenceFault,
     /// 账户配置为 read_only：交易开关关，新单拒、平仓放行。
@@ -239,14 +236,13 @@ impl GateReason {
             GateReason::PolicyCooldown => 1,
             GateReason::AccountBreaker => 2,
             GateReason::DailyLoss => 3,
-            GateReason::AuditHalt => 4,
-            GateReason::PersistenceFault => 5,
-            GateReason::ConfigReadOnly => 6,
-            GateReason::ConfigSuspended => 7,
-            GateReason::TradingDisabled => 8,
-            GateReason::Manual => 9,
-            GateReason::KillSwitch => 10,
-            GateReason::BootUnverifiable => 11,
+            GateReason::PersistenceFault => 4,
+            GateReason::ConfigReadOnly => 5,
+            GateReason::ConfigSuspended => 6,
+            GateReason::TradingDisabled => 7,
+            GateReason::Manual => 8,
+            GateReason::KillSwitch => 9,
+            GateReason::BootUnverifiable => 10,
         }
     }
 
@@ -258,7 +254,6 @@ impl GateReason {
             GateReason::PolicyCooldown => "policy cooldown",
             GateReason::AccountBreaker => "account loss breaker",
             GateReason::DailyLoss => "daily loss limit",
-            GateReason::AuditHalt => "accounting audit halt",
             GateReason::PersistenceFault => "persistence fault",
             GateReason::ConfigReadOnly => "account read-only",
             GateReason::ConfigSuspended => "account suspended",
@@ -397,7 +392,7 @@ impl Core {
         venue_usd: Decimal,
         now_ms: i64,
     ) -> bool {
-        if self.config.mode != Mode::Live {
+        if !self.policies.reconcile.alert_on_venue_balance_drift {
             return false;
         }
         let Some(violation) =
@@ -513,13 +508,6 @@ impl Core {
                         format!(
                             "Daily loss limit for account {} - entries frozen until the next UTC day (exits keep flowing)",
                             account_id
-                        ),
-                    ),
-                    GateReason::AuditHalt => (
-                        CoreErrorCode::RiskRejected,
-                        format!(
-                            "accounting audit halted new entries [{}]: {} - new orders refused, exits keep flowing",
-                            account_id, gate.reason
                         ),
                     ),
                     GateReason::PersistenceFault => (
@@ -722,14 +710,6 @@ impl Core {
         let previous = self.clear_account_gate(account);
         let previous_reason = previous.as_ref().map(|g| g.reason.clone());
 
-        if previous
-            .as_ref()
-            .is_some_and(|g| g.reason_kind == GateReason::AuditHalt)
-            || self.audit.halted_accounts.contains_key(account)
-        {
-            self.audit.halted_accounts.remove(account);
-            self.sync_audit_halt_summary();
-        }
         // 同步清除账户级连亏熔断与策略冷却，防止解冻后被旧冷却重新挡单。
         let account_breaker = crate::risk::limits::account_breaker_key(account);
         self.breaker.clear(&account_breaker);
@@ -914,11 +894,7 @@ impl Core {
         // read-only order is not live - stamping it `live_` would put a
         // misleading label on the one field an operator reads to decide what is
         // real, so it is named for what it is.
-        let prefix = match self.config.mode {
-            Mode::Live => "live",
-            Mode::ReadOnly => "readonly",
-            Mode::Dry => "dry",
-        };
+        let prefix = self.policies.persistence.order_id_prefix;
         let id = format!("{prefix}_{}", self.next_id);
         self.next_id += 1;
         id
