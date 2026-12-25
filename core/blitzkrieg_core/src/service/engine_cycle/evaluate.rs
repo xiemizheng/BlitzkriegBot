@@ -651,9 +651,15 @@ impl Core {
             // out (the clock is the caller's — the rule states a duration,
             // the kernel owns the time). Expired entries are dropped on
             // sight, and nothing about exits is slowed: only entries.
-            let is_hedge_taker_rescue = self.is_hedge_taker_rescue(&req);
-            if is_hedge_taker_rescue {
-                self.retire_resting_maker_for_hedge_rescue(&req, now_ms);
+            let is_hedge_taker_rescue = self.is_hedge_taker_rescue(&req, now_ms);
+            if is_hedge_taker_rescue && self.retire_resting_maker_for_hedge_rescue(&req, now_ms) {
+                tracing::info!(
+                    target: "strategy",
+                    strategy = %name,
+                    token = %req.token_id,
+                    "hedge taker rescue waiting for resting maker cancel ack before placing"
+                );
+                continue;
             }
             if !is_hedge_taker_rescue
                 && let Some(&until) = self.policy_cooldowns.get(req.account_id.as_str())
@@ -1491,9 +1497,15 @@ impl Core {
         let mut cycle_placed: HashMap<(String, bool), u32> = HashMap::new();
         for (token, mut req) in tokens {
             let name = req.strategy.clone();
-            let is_hedge_taker_rescue = self.is_hedge_taker_rescue(&req);
-            if is_hedge_taker_rescue {
-                self.retire_resting_maker_for_hedge_rescue(&req, now_ms);
+            let is_hedge_taker_rescue = self.is_hedge_taker_rescue(&req, now_ms);
+            if is_hedge_taker_rescue && self.retire_resting_maker_for_hedge_rescue(&req, now_ms) {
+                tracing::info!(
+                    target: "strategy",
+                    strategy = %name,
+                    token = %req.token_id,
+                    "hedge taker rescue waiting for resting maker cancel ack before placing"
+                );
+                continue;
             }
             let req_is_hedge = crate::position::is_hedge_strategy(&req.strategy);
             let already_placed = cycle_placed
@@ -2367,21 +2379,47 @@ impl Core {
         let mut obi_scale = Decimal::ONE;
         let mut depth_scale = Decimal::ONE;
         let mut turbulence_scale = Decimal::ONE;
+        let mut loss_streak_scale = Decimal::ONE;
         let mut conviction_boost = Decimal::ONE;
         let mut cap_kelly_upside = false;
         if live_quant {
+            if self.spot_panic_guard.is_enabled() && self.spot_panic_guard.auto_route_enabled() {
+                let (recent_losses, _, _) =
+                    self.recent_directional_loss_streak(&req.account_id, now_ms);
+                if recent_losses >= 2 {
+                    loss_streak_scale = rust_decimal_macros::dec!(0.50);
+                    cap_kelly_upside = true;
+                } else if recent_losses == 1 {
+                    loss_streak_scale = rust_decimal_macros::dec!(0.75);
+                    cap_kelly_upside = true;
+                }
+            }
             let cur_eq = self.account_total_equity(&req.account_id);
             if cur_eq > Decimal::ZERO {
-                let peak = self
-                    .account_peak_equity
-                    .entry(req.account_id.as_str().to_string())
-                    .and_modify(|p| {
-                        if cur_eq > *p {
-                            *p = cur_eq;
-                        }
-                    })
-                    .or_insert(cur_eq);
-                dd_scale = crate::fair_value::drawdown_size_scale(*peak, cur_eq);
+                let has_open = self
+                    .positions
+                    .open_positions()
+                    .iter()
+                    .any(|p| p.account_id == req.account_id && p.shares > Decimal::ZERO);
+                // In LIVE mode, never ratchet peak equity while positions are open:
+                // ledger.available() + open_basis can momentarily double-count principal
+                // before venue cash sync reflects spent USDC.
+                if self.config.mode == Mode::Live && has_open {
+                    if let Some(&peak) = self.account_peak_equity.get(req.account_id.as_str()) {
+                        dd_scale = crate::fair_value::drawdown_size_scale(peak, cur_eq);
+                    }
+                } else {
+                    let peak = self
+                        .account_peak_equity
+                        .entry(req.account_id.as_str().to_string())
+                        .and_modify(|p| {
+                            if cur_eq > *p {
+                                *p = cur_eq;
+                            }
+                        })
+                        .or_insert(cur_eq);
+                    dd_scale = crate::fair_value::drawdown_size_scale(*peak, cur_eq);
+                }
             }
             let req_dir = crate::service::parse_direction(&req.direction);
             let is_up = matches!(req_dir, crate::model::SignalDirection::Up);
@@ -2635,7 +2673,9 @@ impl Core {
                 // Rule W1: Amplify clean high-conviction winners (`0.78..=0.93`) toward
                 // full `1.00x` configured budget when all risk/drawdown/correlation/
                 // turbulence throttles are completely clean and L2/cross-asset confirm.
-                let all_risk_clean = dd_scale == Decimal::ONE
+                let all_risk_clean = regime_scale == Decimal::ONE
+                    && loss_streak_scale == Decimal::ONE
+                    && dd_scale == Decimal::ONE
                     && probation_scale == Decimal::ONE
                     && calib_scale == Decimal::ONE
                     && corr_scale == Decimal::ONE
@@ -2651,12 +2691,12 @@ impl Core {
                     && req.price >= rust_decimal_macros::dec!(0.78)
                     && req.price <= crate::spot_panic::SMART_ROUTE_EARLY_HIGH_PRICE_CAP
                 {
-                    let clean_floor = if req.price <= rust_decimal_macros::dec!(0.86)
-                        || kelly_scale >= Decimal::ONE
-                    {
+                    let clean_floor = if req.price <= rust_decimal_macros::dec!(0.86) {
                         rust_decimal_macros::dec!(0.85)
+                    } else if kelly_scale >= Decimal::ONE {
+                        rust_decimal_macros::dec!(0.65)
                     } else {
-                        rust_decimal_macros::dec!(0.70)
+                        rust_decimal_macros::dec!(0.50)
                     };
                     payoff_scale = payoff_scale.max(clean_floor);
                     let momentum_confirmed = spot_30s_aligned
@@ -2700,7 +2740,8 @@ impl Core {
             * calib_scale
             * obi_scale
             * depth_scale
-            * turbulence_scale;
+            * turbulence_scale
+            * loss_streak_scale;
         let combined_scale = (downside_scale * kelly_scale * conviction_boost)
             .clamp(rust_decimal_macros::dec!(0.15), Decimal::ONE)
             .round_dp(4);
@@ -2717,20 +2758,44 @@ impl Core {
                 Decimal::ONE.min(req.size)
             };
             // Small-bankroll integrity: on Polymarket (5-share minimum lot) in both Dry
-            // and Live modes, if quantitative risk throttles cut the target to <= 50% of
-            // the minimum lot (or below half the floor under active drawdown / probation /
-            // overconfidence scaling), SKIP the trade rather than rounding back up to 5
-            // full shares and violating risk budgets.
-            let severe_risk_throttle = dd_scale < Decimal::ONE
-                || probation_scale < Decimal::ONE
+            // and Live modes, exclude `dd_scale` from the hard skip check so drawdown
+            // scaling only scales down larger sizes toward the 5-share floor and never
+            // acts as a backdoor account freeze on minimum-lot orders.
+            let non_dd_scale = (early_scale
+                * payoff_scale
+                * regime_scale
+                * orthogonal_scale
+                * probation_scale
+                * corr_scale
+                * calib_scale
+                * obi_scale
+                * depth_scale
+                * turbulence_scale
+                * loss_streak_scale
+                * kelly_scale
+                * conviction_boost)
+                .clamp(rust_decimal_macros::dec!(0.15), Decimal::ONE)
+                .round_dp(4);
+            let scaled_non_dd =
+                ((req.size * non_dd_scale) * Decimal::from(100)).trunc() / Decimal::from(100);
+            let severe_risk_throttle = probation_scale < Decimal::ONE
                 || calib_scale < Decimal::ONE
                 || corr_scale < Decimal::ONE
                 || depth_scale < Decimal::ONE;
+            // In LIVE mode, soft pricing/regime/turbulence/OBI multipliers alone must not
+            // starve a small account's 5-share Polymarket minimum-lot orders into zero trades;
+            // only hard-skip in LIVE when an active risk throttle (probation / calibration /
+            // correlation / depth) is engaged.
+            let should_skip_below_floor = if self.config.mode == Mode::Live {
+                severe_risk_throttle && scaled_non_dd < venue_floor / Decimal::TWO
+            } else {
+                non_dd_scale <= rust_decimal_macros::dec!(0.50)
+                    || (severe_risk_throttle && scaled_non_dd < venue_floor / Decimal::TWO)
+            };
             if is_poly
-                && combined_scale < Decimal::ONE
-                && scaled < venue_floor
-                && (combined_scale <= rust_decimal_macros::dec!(0.50)
-                    || (severe_risk_throttle && scaled < venue_floor / Decimal::TWO))
+                && non_dd_scale < Decimal::ONE
+                && scaled_non_dd < venue_floor
+                && should_skip_below_floor
             {
                 if self.config.low_spec_mode || self.config.mode == Mode::Live {
                     tracing::warn!(
@@ -2739,6 +2804,9 @@ impl Core {
                         req_size = %req.size,
                         scaled = %scaled,
                         venue_floor = %venue_floor,
+                        payoff_scale = %payoff_scale,
+                        regime_scale = %regime_scale,
+                        turbulence_scale = %turbulence_scale,
                         dd_scale = %dd_scale,
                         probation_scale = %probation_scale,
                         calib_scale = %calib_scale,
@@ -2752,6 +2820,9 @@ impl Core {
                         req_size = %req.size,
                         scaled = %scaled,
                         venue_floor = %venue_floor,
+                        payoff_scale = %payoff_scale,
+                        regime_scale = %regime_scale,
+                        turbulence_scale = %turbulence_scale,
                         dd_scale = %dd_scale,
                         probation_scale = %probation_scale,
                         calib_scale = %calib_scale,
@@ -2765,7 +2836,7 @@ impl Core {
                     "skipped",
                     "sizing.tiered_quant_below_venue_floor",
                     format!(
-                        "req_size={} * combined_scale={} = {} < venue_floor={} (payoff={} kelly={} regime={} dd={} corr={} obi={} depth={} prob={} calib={})",
+                        "req_size={} * combined_scale={} = {} < venue_floor={} (payoff={} kelly={} regime={} turbulence={} early={} dd={} corr={} obi={} depth={} prob={} calib={})",
                         req.size,
                         combined_scale,
                         scaled,
@@ -2773,6 +2844,8 @@ impl Core {
                         payoff_scale,
                         kelly_scale,
                         regime_scale,
+                        turbulence_scale,
+                        early_scale,
                         dd_scale,
                         corr_scale,
                         obi_scale,
@@ -3410,12 +3483,14 @@ mod startup_warmup_tests {
         )
         .expect("btc up fill");
 
-        // Open an expired prior-round directional DOGE UP position — must NOT penalize current round.
+        // Open a prior-round directional DOGE UP position while its round was live,
+        // so by `now_ms` it is expired and must NOT penalize the current round.
+        let prior_round_ms = expired_slot * 1_000 + 10_000;
         core.book_snapshot(
             "tok-doge-up",
             vec![(dec!(0.50), dec!(100))],
             vec![(dec!(0.52), dec!(100))],
-            now_ms,
+            prior_round_ms,
         );
         core.place(
             OrderRequest {
@@ -3433,7 +3508,7 @@ mod startup_warmup_tests {
                 account_id: default_account_id(),
             },
             0,
-            now_ms,
+            prior_round_ms,
         )
         .expect("doge expired fill");
 
@@ -4321,5 +4396,183 @@ mod startup_warmup_tests {
             turb.size,
             clean_win.size
         );
+    }
+
+    #[test]
+    fn live_peak_equity_never_double_counts_open_position_and_dd_never_skips_poly_floor() {
+        use crate::model::{FillPolicy, Mode, OrderRequest, Side, default_account_id};
+        use rust_decimal_macros::dec;
+
+        let cfg = crate::service::CoreConfig {
+            mode: Mode::Live,
+            ..Default::default()
+        };
+        let mut core = crate::service::Core::new(cfg);
+        core.accounts
+            .account_mut(&default_account_id())
+            .expect("default")
+            .venue = "polymarket".to_string();
+
+        // 1. Flat LIVE account synced at $21.35 sets clean peak = $21.35.
+        core.fold_venue_free("polymarket", dec!(21.35));
+        let mut probe = OrderRequest {
+            token_id: "tok_live_dd".into(),
+            condition_id: "cond_live_dd".into(),
+            side: Side::Buy,
+            mode: FillPolicy::Maker,
+            price: dec!(0.35),
+            size: dec!(5),
+            internal_key: "k_dd_1".into(),
+            strategy: "btc_vol_breakout_5m_taker".into(),
+            asset: "BTC".into(),
+            direction: "up".into(),
+            round_slot: 1_700_000_000,
+            account_id: default_account_id(),
+        };
+        assert!(core.apply_tiered_quant_sizing(
+            &mut probe,
+            "btc_vol_breakout_5m_taker",
+            60,
+            true,
+            1_700_000_000_000
+        ));
+        assert_eq!(
+            core.account_peak_equity.get("default").copied(),
+            Some(dec!(21.35))
+        );
+
+        // 2. Open a LIVE position while ledger cash hasn't dropped yet (simulating the
+        // double-count window where available + open_basis = $21.35 + $3.20 = $24.55).
+        let held = crate::position::OpenPosition {
+            id: "pos-live-dd".into(),
+            strategy: "btc_vol_breakout_5m_taker".into(),
+            asset: "BTC".into(),
+            direction: crate::model::SignalDirection::Up,
+            token_id: "tok_live_dd".into(),
+            condition_id: "cond_live_dd".into(),
+            entry_price: dec!(0.50),
+            price_state: crate::price_state::PriceState::observed_bid(dec!(0.50), 0),
+            shares: dec!(6.4),
+            cost_usd: dec!(3.20),
+            was_maker_entry: false,
+            entry_fee_pct: Decimal::ZERO,
+            entry_role: crate::model::OrderRole::Taker,
+            exit_role: crate::model::OrderRole::Taker,
+            target_exit_price: None,
+            entered_at_ms: 1_700_000_001_000,
+            expires_at_ms: 1_700_000_300_000,
+            account_id: default_account_id(),
+            venue: "polymarket".into(),
+            partner_token_id: String::new(),
+            last_book_ts: 0,
+            round_duration_sec: 300,
+            round_slot: 1_700_000_000,
+            state: crate::exit_policy::ExitState::new(dec!(0.50), 0),
+            flows: crate::position::CashFlows::default(),
+        };
+        core.positions.restore_open(vec![held], None);
+        let mut probe2 = probe.clone();
+        probe2.internal_key = "k_dd_2".into();
+        assert!(core.apply_tiered_quant_sizing(
+            &mut probe2,
+            "btc_vol_breakout_5m_taker",
+            60,
+            true,
+            1_700_000_002_000
+        ));
+        assert_eq!(
+            core.account_peak_equity.get("default").copied(),
+            Some(dec!(21.35)),
+            "LIVE mode must NOT ratchet peak equity while an open position exists"
+        );
+
+        // 3. Even if a stale poisoned peak ($24.55 vs $21.35 -> dd_scale=0.25) is present,
+        // drawdown scaling alone must NOT skip a 5-share Polymarket minimum-lot order.
+        core.account_peak_equity
+            .insert("default".to_string(), dec!(24.55));
+        let mut floor_req = probe.clone();
+        floor_req.internal_key = "k_dd_3".into();
+        floor_req.size = dec!(5);
+        assert!(
+            core.apply_tiered_quant_sizing(
+                &mut floor_req,
+                "btc_vol_breakout_5m_taker",
+                60,
+                true,
+                1_700_000_003_000
+            ),
+            "dd_scale=0.25 must not silently freeze/skip 5-share Polymarket floor orders"
+        );
+        assert_eq!(floor_req.size, dec!(5));
+
+        // 4. Once flat again (no open positions), `fold_venue_free` self-heals the poisoned
+        // peak ($24.55) back to actual free balance ($21.35).
+        core.positions.remove_account_positions("default");
+        core.fold_venue_free("polymarket", dec!(21.35));
+        assert_eq!(
+            core.account_peak_equity.get("default").copied(),
+            Some(dec!(21.35)),
+            "flat LIVE fold_venue_free must self-heal poisoned peak equity"
+        );
+    }
+
+    #[test]
+    fn live_polymarket_soft_multipliers_do_not_skip_minimum_lot_order() {
+        use crate::model::{FillPolicy, Mode, OrderRequest, Side, default_account_id};
+        use rust_decimal_macros::dec;
+
+        let cfg = crate::service::CoreConfig {
+            mode: Mode::Live,
+            ..Default::default()
+        };
+        let mut core = crate::service::Core::new(cfg);
+        core.accounts
+            .account_mut(&default_account_id())
+            .expect("default")
+            .venue = "polymarket".to_string();
+        core.fold_venue_free("polymarket", dec!(21.36));
+
+        // Simulate elevated volatility / whipsaw so payoff * regime * turbulence <= 0.50.
+        let slot = 1_700_000_100_i64;
+        let t_now = slot * 1_000 + 61_000;
+        for (i, px) in [
+            dec!(100.0),
+            dec!(100.4),
+            dec!(99.9),
+            dec!(100.45),
+            dec!(99.85),
+            dec!(100.4),
+        ]
+        .iter()
+        .enumerate()
+        {
+            core.spot_panic_guard
+                .on_spot("SOL", *px, t_now - (60_000 - i as i64 * 10_000));
+        }
+        let mut req = OrderRequest {
+            token_id: "tok_live_soft_floor".into(),
+            condition_id: "cond_live_soft_floor".into(),
+            side: Side::Buy,
+            mode: FillPolicy::Maker,
+            price: dec!(0.92),
+            size: dec!(5),
+            internal_key: "k_soft_floor_1".into(),
+            strategy: "mined_panic_flight_winner_g1_1".into(),
+            asset: "SOL".into(),
+            direction: "up".into(),
+            round_slot: slot,
+            account_id: default_account_id(),
+        };
+        assert!(
+            core.apply_tiered_quant_sizing(
+                &mut req,
+                "mined_panic_flight_winner_g1_1",
+                239,
+                true,
+                t_now,
+            ),
+            "LIVE Polymarket must clamp to the 5-share floor instead of skipping on soft multipliers"
+        );
+        assert_eq!(req.size, dec!(5));
     }
 }

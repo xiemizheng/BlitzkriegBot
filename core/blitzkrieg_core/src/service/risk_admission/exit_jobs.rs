@@ -45,6 +45,19 @@ pub(crate) struct ExitJob {
     pub(crate) close_shares: Option<Decimal>,
 }
 
+/// Minimum remaining time before binary round expiry required before placing or
+/// keeping any opposite-leg synthetic hedge BUY (`exit-hedge:`, `exit-hedge-maker:`,
+/// `exit-hedge-escape:`). Inside the final 15 seconds, binary markets collapse to
+/// binary extremes and opposite-leg buying risks buying worthless dust right
+/// before settlement.
+pub(crate) const HEDGE_EXIT_MIN_TIME_LEFT_MS: i64 = 15_000;
+
+/// Maximum limit cushion above opposite-leg `opp_vwap` allowed on a Taker
+/// `exit-hedge:` BUY. Polymarket CLOB FAK/FOK BUY orders sign `makerAmount = size * limit`
+/// USDC and spend up to that USDC budget when price-improved, so keeping `opp_limit`
+/// tightly bounded near `opp_vwap` prevents share-count amplification.
+const HEDGE_EXIT_MAX_LIMIT_OVER_VWAP: Decimal = Decimal::from_parts(5, 0, 0, false, 2);
+
 impl Core {
     /// #963: submit strategy-signal close intents IMMEDIATELY, before this
     /// cycle's entries are placed. The live engine cycle drains exit intents
@@ -110,6 +123,12 @@ impl Core {
             else {
                 continue;
             };
+            if exit_reason_from_strategy_tag(&intent.reason) == ExitReason::ThesisDeathExit
+                && pos.expires_at_ms > 0
+                && now_ms >= pos.expires_at_ms
+            {
+                continue;
+            }
             if !has_job.insert(pos.id.clone()) {
                 continue; // an automated/policy exit already closes it this cycle
             }
@@ -342,39 +361,55 @@ impl Core {
             // (no book, no bid,<=bid,>=ask) falls back to the kernel's own
             // maker pricing: the advisory can choose where to rest among the
             // legal grid points, it cannot widen what the kernel pays for.
+            let exit_cfg = self.exit_config_for(&job.account_id);
+            let stub_bid_floor = self
+                .books
+                .get(&job.token)
+                .and_then(|b| b.best_bid())
+                .filter(|b| *b >= Decimal::new(5, 2))
+                .map(|best_bid| {
+                    let max_drop = (exit_cfg.max_bid_wick_pct / Decimal::ONE_HUNDRED)
+                        .clamp(Decimal::new(15, 2), Decimal::new(50, 2));
+                    (best_bid * (Decimal::ONE - max_drop))
+                        .max(Decimal::new(5, 2))
+                        .round_dp(2)
+                })
+                .unwrap_or_else(|| Decimal::new(1, 2));
+            let mut walked_bid_px: Option<Decimal> = None;
             let price = if mode == FillPolicy::Taker {
                 let base = marketable_exit_price(job.price, self.config.exit_taker_slip_ticks);
-                if matches!(
-                    job.reason,
-                    ExitReason::ThesisDeathExit | ExitReason::StopLoss | ExitReason::ForceExit
-                ) {
-                    // Protective stops must not stall on a thin or fast-moving
-                    // top-of-book (FAK no-match rejection storm): walk the bid
-                    // book to the level covering `size`, apply slip-tick cushion
-                    // below that worst level so a 1-tick in-flight drop still
-                    // crosses, and when total resting bid depth is thinner than
-                    // `size`, sweep all resting bids down to the lowest bid
-                    // (minus slip cushion, floored at 0.01) so FAK partially
-                    // liquidates immediately instead of rejecting at zero fill.
-                    if let Some((_, worst)) = self.marketable_walk(
-                        Side::Sell,
-                        &job.token,
-                        size,
-                        Decimal::new(1, 2),
-                        now_ms,
-                    ) {
-                        marketable_exit_price(worst, self.config.exit_taker_slip_ticks).min(base)
-                    } else if let Some(lowest_bid) = self.books.get(&job.token).and_then(|b| {
+                let is_ev_salvage = job.internal_key.starts_with("exit-ev:");
+                if !is_ev_salvage
+                    && matches!(
+                        job.reason,
+                        ExitReason::ThesisDeathExit | ExitReason::StopLoss | ExitReason::ForceExit
+                    )
+                {
+                    // Protective stops walk the bid book to cover `size` without
+                    // ever sweeping down into `$0.01` stub bids when the live
+                    // best bid is still healthy (`>= $0.05`). If depth above
+                    // `stub_bid_floor` is thinner than `size`, liquidate only
+                    // down to the lowest non-stub resting bid (`>= stub_bid_floor`).
+                    if let Some((_, worst)) =
+                        self.marketable_walk(Side::Sell, &job.token, size, stub_bid_floor, now_ms)
+                    {
+                        walked_bid_px = Some(worst);
+                        marketable_exit_price(worst, self.config.exit_taker_slip_ticks)
+                            .max(stub_bid_floor)
+                            .min(base)
+                    } else if let Some(lowest_safe_bid) = self.books.get(&job.token).and_then(|b| {
                         b.bids
                             .iter()
-                            .filter(|(p, s)| *p > Decimal::ZERO && *s > Decimal::ZERO)
+                            .filter(|(p, s)| *p >= stub_bid_floor && *s > Decimal::ZERO)
                             .map(|(p, _)| *p)
                             .min()
                     }) {
-                        marketable_exit_price(lowest_bid, self.config.exit_taker_slip_ticks)
+                        walked_bid_px = Some(lowest_safe_bid);
+                        marketable_exit_price(lowest_safe_bid, self.config.exit_taker_slip_ticks)
+                            .max(stub_bid_floor)
                             .min(base)
                     } else {
-                        base
+                        base.max(stub_bid_floor)
                     }
                 } else {
                     base
@@ -413,24 +448,23 @@ impl Core {
                 }
             };
             // Protect `thesis_death_exit` against single-tick liquidity air
-            // pockets: when the top-of-book bid sits more than `max_bid_wick_pct`
-            // below the live mid AND the live mid itself has NOT breached the
-            // stop-loss threshold below entry, withhold the dislocated dump on
-            // this tick and emit a rate-limited WARN. When the live mid confirms
-            // the crash (or bid/ask move down together), the full-taker close
-            // proceeds immediately on the same tick.
-            let exit_cfg = self.exit_config_for(&job.account_id);
+            // pockets: check both top-of-book `job.price` and the walked
+            // resting bid level (before slip-tick cushion) against the live mid.
             if job.reason == ExitReason::ThesisDeathExit
                 && let Some(book) = self.books.get(&job.token)
             {
                 let view = crate::exit_policy::BookView::from_book(book, book.received_ms);
                 let threshold = exit_cfg.max_bid_wick_pct;
+                let check_px = match walked_bid_px {
+                    Some(w) if w > Decimal::ZERO => job.price.min(w),
+                    _ => job.price,
+                };
                 if view.mid_price > Decimal::ZERO
-                    && job.price > Decimal::ZERO
-                    && job.price < view.mid_price
+                    && check_px > Decimal::ZERO
+                    && check_px < view.mid_price
                 {
                     let wick_pct =
-                        (view.mid_price - job.price) / view.mid_price * Decimal::ONE_HUNDRED;
+                        (view.mid_price - check_px) / view.mid_price * Decimal::ONE_HUNDRED;
                     if wick_pct > threshold {
                         let entry_price = self
                             .positions
@@ -515,7 +549,28 @@ impl Core {
                 if self.has_live_hedge_exit_buy(&job) {
                     continue;
                 }
-                if self.cancel_resting_hedge_exit_makers_for_job(&job, now_ms) {
+                let has_escape_maker = self.has_live_hedge_escape_maker(&job);
+                if has_escape_maker {
+                    // A passive `exit-hedge-escape:` maker is resting because
+                    // the direct bid book was hollow and Taker hedging exceeded
+                    // the combined-cost cap. Do NOT let it permanently silence
+                    // urgent stops: if either a Taker hedge or a healthy direct
+                    // bid walk is now available, cancel the passive escape and
+                    // escalate; otherwise keep it resting rather than dumping
+                    // into a hollow book.
+                    let can_taker_hedge = self
+                        .try_build_hedge_exit_order(&job, size, now_ms)
+                        .is_some();
+                    let direct_bid_healthy = self
+                        .marketable_walk(Side::Sell, &job.token, size, stub_bid_floor, now_ms)
+                        .is_some();
+                    if !can_taker_hedge && !direct_bid_healthy {
+                        continue;
+                    }
+                    if self.cancel_resting_hedge_exit_makers_for_job(&job, now_ms) {
+                        continue;
+                    }
+                } else if self.cancel_resting_hedge_exit_makers_for_job(&job, now_ms) {
                     continue;
                 }
                 if let Some(hedge_order) = self.try_build_hedge_exit_order(&job, size, now_ms) {
@@ -620,7 +675,8 @@ impl Core {
 
     /// True when an active Taker `exit-hedge:` BUY order is already in flight
     /// on this position's opposite binary leg for the same account. Resting
-    /// passive `exit-hedge-maker:` orders do NOT block escalation.
+    /// passive `exit-hedge-maker:` and `exit-hedge-escape:` orders do NOT
+    /// unconditionally block escalation.
     fn has_live_hedge_exit_buy(&self, job: &ExitJob) -> bool {
         let Some(pos) = self
             .positions
@@ -640,8 +696,32 @@ impl Core {
                 o.status.is_live()
                     && !o.cancel_requested
                     && o.account_id == job.account_id
-                    && (o.internal_key.starts_with("exit-hedge:")
-                        || o.internal_key.starts_with("exit-hedge-escape:"))
+                    && o.internal_key.starts_with("exit-hedge:")
+            })
+    }
+
+    /// True when a passive `exit-hedge-escape:` Maker BUY order is resting on
+    /// this position's opposite binary leg.
+    fn has_live_hedge_escape_maker(&self, job: &ExitJob) -> bool {
+        let Some(pos) = self
+            .positions
+            .open_positions()
+            .iter()
+            .find(|p| p.id == job.position_id)
+        else {
+            return false;
+        };
+        let Some(partner_token) = self.resolve_partner_token_for_position(pos) else {
+            return false;
+        };
+        self.ome
+            .live_for(&partner_token, Side::Buy)
+            .into_iter()
+            .any(|o| {
+                o.status.is_live()
+                    && !o.cancel_requested
+                    && o.account_id == job.account_id
+                    && o.internal_key.starts_with("exit-hedge-escape:")
             })
     }
 
@@ -670,7 +750,8 @@ impl Core {
             .filter(|o| {
                 o.status.is_live()
                     && o.account_id == job.account_id
-                    && o.internal_key.starts_with("exit-hedge-maker:")
+                    && (o.internal_key.starts_with("exit-hedge-maker:")
+                        || o.internal_key.starts_with("exit-hedge-escape:"))
             })
             .map(|o| o.order_id.clone())
             .collect();
@@ -711,6 +792,15 @@ impl Core {
             .iter()
             .find(|p| p.id == job.position_id && p.account_id == job.account_id)?
             .clone();
+        if pos.expires_at_ms > 0
+            && pos.expires_at_ms.saturating_sub(now_ms) < HEDGE_EXIT_MIN_TIME_LEFT_MS
+        {
+            return None;
+        }
+        let size = size.min(crate::position::floor_to_grid(pos.shares));
+        if size <= Decimal::ZERO {
+            return None;
+        }
         if pos.condition_id.is_empty()
             || crate::position::is_hedge_strategy(&pos.strategy)
             || pos.strategy.starts_with("pair_")
@@ -758,6 +848,11 @@ impl Core {
         let (opp_vwap, opp_worst_ask) =
             opp_book.walk_marketable(Side::Buy, Decimal::new(99, 2), size)?;
         if opp_worst_ask <= Decimal::ZERO || opp_worst_ask >= Decimal::ONE {
+            return None;
+        }
+        if opp_vwap < crate::risk::MIN_BUY_PRICE_FLOOR
+            || opp_worst_ask < crate::risk::MIN_BUY_PRICE_FLOOR
+        {
             return None;
         }
         let opp_best_ask = opp_book.best_ask().unwrap_or(opp_vwap);
@@ -851,7 +946,10 @@ impl Core {
             }
         }
         let slip_ticks = self.config.exit_taker_slip_ticks.max(1);
-        let opp_limit = (opp_worst_ask + Decimal::new(slip_ticks, 2)).min(Decimal::new(99, 2));
+        let max_limit_from_vwap = opp_vwap + HEDGE_EXIT_MAX_LIMIT_OVER_VWAP;
+        let opp_limit = (opp_worst_ask + Decimal::new(slip_ticks, 2))
+            .min(max_limit_from_vwap)
+            .min(Decimal::new(99, 2));
         let required_cash = (opp_limit + fees.fee_per_share(opp_limit)) * size;
         let available_cash = self.accounts.ledger_of(&job.account_id).ok()?.available();
         if available_cash < required_cash {
@@ -933,6 +1031,15 @@ impl Core {
             .iter()
             .find(|p| p.id == job.position_id && p.account_id == job.account_id)?
             .clone();
+        if pos.expires_at_ms > 0
+            && pos.expires_at_ms.saturating_sub(now_ms) < HEDGE_EXIT_MIN_TIME_LEFT_MS
+        {
+            return None;
+        }
+        let size = size.min(crate::position::floor_to_grid(pos.shares));
+        if size <= Decimal::ZERO {
+            return None;
+        }
         if pos.condition_id.is_empty()
             || crate::position::is_hedge_strategy(&pos.strategy)
             || pos.strategy.starts_with("pair_")
@@ -1148,7 +1255,9 @@ impl Core {
                 let Some(pos) = held else {
                     return Some((o.order_id.clone(), None));
                 };
-                if pos.expires_at_ms > 0 && pos.expires_at_ms <= now_ms {
+                if pos.expires_at_ms > 0
+                    && pos.expires_at_ms.saturating_sub(now_ms) < HEDGE_EXIT_MIN_TIME_LEFT_MS
+                {
                     return Some((o.order_id.clone(), Some(pos.id.clone())));
                 }
                 let already_paired = open_snapshot.iter().any(|other| {
@@ -1178,7 +1287,30 @@ impl Core {
                 if exiting {
                     return Some((o.order_id.clone(), Some(pos.id.clone())));
                 }
-                if !is_escape {
+                if is_escape {
+                    // Refresh stale passive escape makers when the opposite
+                    // best ask shifts by >= 2c so they do not sit dead far
+                    // from the book while the position bleeds.
+                    if let Some(opp_ask) = self
+                        .books
+                        .get(&o.token_id)
+                        .and_then(|b| b.best_ask())
+                        .filter(|px| *px > one_cent)
+                    {
+                        let cost_cap_px = (crate::exit_policy::DEFAULT_HEDGE_EXIT_MAX_COMBINED_COST
+                            - pos.entry_price
+                            - one_cent)
+                            .min(Decimal::new(95, 2));
+                        let target_px = (opp_ask - one_cent).min(cost_cap_px).round_dp(2);
+                        if target_px >= Decimal::new(3, 2)
+                            && target_px < opp_ask
+                            && (target_px - o.price).abs() >= min_reprice_delta
+                            && now_ms.saturating_sub(o.submitted_at_ms) >= REPRICE_DEBOUNCE_MS
+                        {
+                            return Some((o.order_id.clone(), Some(pos.id.clone())));
+                        }
+                    }
+                } else {
                     let held_mark = self
                         .books
                         .get(&pos.token_id)
@@ -1227,7 +1359,8 @@ impl Core {
             if pos.shares <= Decimal::ZERO
                 || pos.entry_price <= Decimal::ZERO
                 || pos.condition_id.is_empty()
-                || (pos.expires_at_ms > 0 && pos.expires_at_ms <= now_ms)
+                || (pos.expires_at_ms > 0
+                    && pos.expires_at_ms.saturating_sub(now_ms) < HEDGE_EXIT_MIN_TIME_LEFT_MS)
                 || crate::position::is_hedge_strategy(&pos.strategy)
                 || pos.strategy.starts_with("pair_")
                 || (holds_to_settlement && pos.entry_price >= Decimal::new(80, 2))
@@ -1524,7 +1657,20 @@ impl Core {
             }
         }
 
+        let live_mode = !self.config.mode.settles_locally();
         for (account_id, condition_id, sample_token_id) in candidates {
+            let neg_risk = self
+                .engine
+                .as_ref()
+                .and_then(|e| e.neg_risk_of(&sample_token_id))
+                .unwrap_or(false);
+            // In Live mode, NegRisk merge is not automated on-chain: deleting
+            // both positions from `positions.open` here would strand winning
+            // shares away from expiry settlement redemption. Let paired NegRisk
+            // legs settle cleanly through `sync_settlement_watch` instead.
+            if live_mode && neg_risk {
+                continue;
+            }
             let Some(outcome) =
                 self.positions
                     .merge_condition_for_account(&account_id, &condition_id, now_ms)
@@ -1532,11 +1678,6 @@ impl Core {
                 continue;
             };
             if outcome.pairs_merged > Decimal::ZERO {
-                let neg_risk = self
-                    .engine
-                    .as_ref()
-                    .and_then(|e| e.neg_risk_of(&sample_token_id))
-                    .unwrap_or(false);
                 let claim_id = self.settlement.note_merge_burned(
                     &outcome.condition_id,
                     outcome.account_id.as_str(),
@@ -3066,6 +3207,153 @@ mod hedge_exit_tests {
         assert!(
             core.ome.live_for("tok_dn", Side::Buy).is_empty(),
             "Maker escape must cancel immediately once position becomes paired"
+        );
+    }
+
+    #[test]
+    fn hedge_exit_and_maker_escape_reject_expired_positions_and_dust_opposite_books() {
+        let mut core = make_dry_core_with_balance(dec!(100), true);
+        let pos_id = seed_open_up_position(&mut core, dec!(20));
+        // Position expires_at_ms is 300_000. At now_ms = 306_000 (+6s post-expiry),
+        // neither Taker hedge-exit nor Maker escape may build a BUY order.
+        core.book_snapshot(
+            "tok_up",
+            vec![(dec!(0.08), dec!(2))],
+            vec![(dec!(0.15), dec!(50))],
+            306_000,
+        );
+        core.book_snapshot(
+            "tok_dn",
+            vec![(dec!(0.76), dec!(50))],
+            vec![(dec!(0.78), dec!(50))],
+            306_000,
+        );
+        let job = make_stop_job(&pos_id);
+        assert!(
+            core.try_build_hedge_exit_order(&job, dec!(20), 306_000)
+                .is_none(),
+            "expired position must never build a Taker hedge-exit BUY"
+        );
+        assert!(
+            core.try_build_hedge_maker_escape_order(&job, dec!(20), 306_000)
+                .is_none(),
+            "expired position must never build a Maker hedge-escape BUY"
+        );
+
+        // Before expiry (10_000), a dust opposite-leg ask ($0.001 or $0.02) must
+        // also be rejected by MIN_BUY_PRICE_FLOOR.
+        core.book_snapshot(
+            "tok_up",
+            vec![(dec!(0.10), dec!(2))],
+            vec![(dec!(0.20), dec!(50))],
+            10_000,
+        );
+        core.book_snapshot(
+            "tok_dn",
+            vec![(dec!(0.001), dec!(50))],
+            vec![(dec!(0.001), dec!(5000))],
+            10_000,
+        );
+        assert!(
+            core.try_build_hedge_exit_order(&job, dec!(20), 10_000)
+                .is_none(),
+            "dust opposite ask ($0.001 < $0.03) must never build a Taker hedge-exit BUY"
+        );
+        core.book_snapshot(
+            "tok_dn",
+            vec![(dec!(0.01), dec!(50))],
+            vec![(dec!(0.02), dec!(5000))],
+            10_000,
+        );
+        assert!(
+            core.try_build_hedge_exit_order(&job, dec!(20), 10_000)
+                .is_none(),
+            "dust opposite ask ($0.02 < $0.03) must never build a Taker hedge-exit BUY"
+        );
+    }
+
+    #[test]
+    fn hedge_exit_enforces_near_expiry_cutoff_tight_limit_and_1_to_1_share_cap() {
+        let mut core = make_dry_core_with_balance(dec!(100), true);
+        let pos_id = seed_open_up_position(&mut core, dec!(5));
+        let job = make_stop_job(&pos_id);
+
+        // Opposite book has deep $0.08 liquidity AND a resting $0.99 tail ask.
+        // Before the walk_marketable fix, opp_worst_ask returned $0.99 and
+        // submitted a $0.99 FAK BUY that blew up Polymarket makerAmount.
+        core.book_snapshot(
+            "tok_up",
+            vec![(dec!(0.08), dec!(2))],
+            vec![(dec!(0.15), dec!(50))],
+            10_000,
+        );
+        core.book_snapshot(
+            "tok_dn",
+            vec![(dec!(0.06), dec!(50))],
+            vec![(dec!(0.08), dec!(500)), (dec!(0.99), dec!(500))],
+            10_000,
+        );
+        let req = core
+            .try_build_hedge_exit_order(&job, dec!(10), 10_000)
+            .expect("valid mid-round hedge exit must build");
+        assert_eq!(
+            req.size,
+            dec!(5),
+            "hedge BUY size must be strictly clamped 1:1 to held position shares (5, not 10)"
+        );
+        assert!(
+            req.price <= dec!(0.13),
+            "opp_limit must track true touched ask ($0.08 + slip), NEVER $0.99 tail ask: got {}",
+            req.price
+        );
+
+        // Inside final 15s before expiry (expires_at_ms = 300_000, now_ms = 290_000 -> 10s left):
+        // Taker hedge-exit and Maker escape must both refuse.
+        core.book_snapshot(
+            "tok_up",
+            vec![(dec!(0.08), dec!(2))],
+            vec![(dec!(0.15), dec!(50))],
+            290_000,
+        );
+        core.book_snapshot(
+            "tok_dn",
+            vec![(dec!(0.76), dec!(50))],
+            vec![(dec!(0.78), dec!(50))],
+            290_000,
+        );
+        assert!(
+            core.try_build_hedge_exit_order(&job, dec!(5), 290_000)
+                .is_none(),
+            "near-expiry (<15s) position must not submit Taker hedge-exit BUY"
+        );
+        assert!(
+            core.try_build_hedge_maker_escape_order(&job, dec!(5), 290_000)
+                .is_none(),
+            "near-expiry (<15s) position must not submit Maker hedge-escape BUY"
+        );
+
+        // Post-expiry strategy ThesisDeathExit intent must produce ZERO ExitJobs.
+        core.book_snapshot(
+            "tok_up",
+            vec![(dec!(0.99), dec!(50))],
+            vec![(dec!(0.999), dec!(50))],
+            301_318,
+        );
+        let mut has_job = HashSet::new();
+        let jobs = core.exit_jobs_from_strategy_intents(
+            vec![crate::strategies::StrategyExitIntent {
+                token_id: "tok_up".into(),
+                reason: "thesis_death_exit".into(),
+                use_maker: false,
+                exit_price: None,
+                account_id: "default".into(),
+            }],
+            &mut has_job,
+            301_318,
+        );
+        assert!(
+            jobs.is_empty(),
+            "post-expiry strategy exit intent must produce zero ExitJobs"
         );
     }
 }

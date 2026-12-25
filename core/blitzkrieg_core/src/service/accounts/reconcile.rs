@@ -77,25 +77,12 @@ impl Core {
                 ),
                 ts,
             );
-            // The freeze lands on the venue's bound accounts (multi-account
-            // #532 routing): same contract as `freeze_account` — new entries
-            // refused, closes keep flowing.
-            let bound = self.accounts.account_ids_bound_to_venue(venue);
-            if bound.is_empty() {
-                // #187: NO account carries this venue's failure. The old code
-                // escalated to `freeze_trading` → `risk.kill` +
-                // `GLOBAL_KILL_ACCOUNT`, so one venue's network blip stopped
-                // every account on every venue (the audit's P1-7). A venue
-                // failure may only ever produce a VENUE-scoped halt, so it
-                // lands on the venue axis and stays unattributed — the alert
-                // names the venue and says no account is bound, instead of
-                // quietly pretending the whole kernel is broken.
-                self.halt_venue_unattributed(venue, message, ts);
-                return;
-            }
-            for account in bound {
-                self.freeze_account_auto(&account, message.clone(), Some(venue), ts);
-            }
+            // Loss-only freeze policy: self-check failures emit a RiskAlert
+            // without freezing accounts or halting venues.
+            self.emit(Event::RiskAlert {
+                code: blitzkrieg_market_api::CoreErrorCode::VenueError,
+                message,
+            });
         }
     }
 
@@ -149,55 +136,17 @@ impl Core {
             &crate::model::CoreError::new(err.code, message.clone()),
             now_ms,
         );
-        if streak >= SWEEP_FAILURE_FREEZE {
-            let message = format!(
-                "reconciliation sweep failed {streak} times in a row on {venue}: {}",
-                err.message
-            );
-            let accounts = self.accounts.account_ids_bound_to_venue(venue);
-            if accounts.is_empty() {
-                // #187: same narrowing as the self-check path above — a venue
-                // with nobody bound to it gets a VENUE halt and an unattributed
-                // alert, never a process-level kill switch.
-                self.halt_venue_unattributed(venue, message, now_ms);
-                return;
-            }
-            for account in accounts {
-                self.freeze_account_auto(&account, message.clone(), Some(venue), now_ms);
-            }
+        // Loss-only freeze policy: reconciliation sweep failures are alert-only
+        // and never freeze accounts or halt venues.
+        if streak == SWEEP_FAILURE_FREEZE {
+            self.emit(Event::RiskAlert {
+                code: err.code,
+                message: format!(
+                    "reconciliation sweep failed {streak} times in a row on {venue} (alert-only, trading not frozen): {}",
+                    err.message
+                ),
+            });
         }
-    }
-
-    /// #187: a venue health failure with **no account bound to it**. The venue
-    /// axis takes the halt; the operator gets an unattributed alert that says so
-    /// in words. It does NOT touch `risk.kill` / `GLOBAL_KILL_ACCOUNT` — that
-    /// is the operator's lever alone (`HaltScope::GlobalOperator`).
-    ///
-    /// Returns `true` when this transitioned the venue from healthy to halted
-    /// (the 0 → 1 edge) — the alert fires once per outage, not once per probe.
-    fn halt_venue_unattributed(&mut self, venue: &str, message: String, now_ms: i64) -> bool {
-        let is_new = self.venue_halts.halt(venue, message.clone(), now_ms);
-        if !is_new {
-            return false;
-        }
-        tracing::error!(
-            venue = %venue,
-            "{}",
-            format!(
-                "venue `{venue}` halted (venue scope, NO account bound): {message}"
-            )
-        );
-        // An unattributed alert, not a silent drop and not an escalation: the
-        // panel's risk-alert lane shows the venue and the fact that nobody is
-        // bound to it, so the operator can bind an account or fix the venue.
-        self.emit(Event::RiskAlert {
-            code: blitzkrieg_market_api::CoreErrorCode::VenueError,
-            message: format!(
-                "场馆 {venue} 已停止新入场（venue 作用域）：没有任何账户绑定该 venue，\
-                 因此无法落到账户闸门；未升级为全局熔断。原因：{message}"
-            ),
-        });
-        true
     }
 
     /// Legacy global form kept for callers with no venue attribution. The
@@ -224,14 +173,14 @@ impl Core {
             &crate::model::CoreError::new(err.code, message.clone()),
             now_ms,
         );
-        if streak >= SWEEP_FAILURE_FREEZE {
-            self.freeze_trading(
-                format!(
-                    "reconciliation sweep failed {streak} times in a row: {}",
+        if streak == SWEEP_FAILURE_FREEZE {
+            self.emit(Event::RiskAlert {
+                code: err.code,
+                message: format!(
+                    "reconciliation sweep failed {streak} times in a row (alert-only, trading not frozen): {}",
                     err.message
                 ),
-                now_ms,
-            );
+            });
         }
     }
 
@@ -361,11 +310,17 @@ impl Core {
         snap: crate::reconcile::VenueSnapshot,
         venue: &str,
     ) -> CoreResult<crate::reconcile::ReconcileReport> {
-        // Which orders actually rested at sweep time. The OME mutation below
-        // stamps them terminal in one pass, so this is the only place the
-        // `was_live` guard `cancel` uses can still be read (#776). Taken over
-        // ALL live orders: the scoped sweep below only touches its own venue's
-        // rows, so a sibling's id here is simply never consulted.
+        self.reconcile_for_venue_with_health(snap, venue, false)
+    }
+
+    /// Reconcile a venue snapshot with an explicit `trades_degraded` signal
+    /// (true when the venue's trade-history endpoint failed with 5xx).
+    pub fn reconcile_for_venue_with_health(
+        &mut self,
+        snap: crate::reconcile::VenueSnapshot,
+        venue: &str,
+        trades_degraded: bool,
+    ) -> CoreResult<crate::reconcile::ReconcileReport> {
         let live_before: HashSet<OrderId> = self
             .ome
             .live_orders()
@@ -373,14 +328,15 @@ impl Core {
             .map(|o| o.order_id.clone())
             .collect();
         let report = if venue.is_empty() {
-            crate::reconcile::reconcile(self, &snap)?
+            crate::reconcile::reconcile_scoped_with_health(
+                self,
+                &snap,
+                &HashSet::new(),
+                trades_degraded,
+            )?
         } else {
-            // Orders whose execution venue is a DIFFERENT one are not this
-            // sweep's business. An order whose venue cannot be resolved today
-            // (engine down, token delisted) stays in scope: no other sweep can
-            // prove anything about it either.
             let skip = self.other_venue_orders(venue);
-            crate::reconcile::reconcile_scoped(self, &snap, &skip)?
+            crate::reconcile::reconcile_scoped_with_health(self, &snap, &skip, trades_degraded)?
         };
         // The sweep channel for this venue just proved itself alive — reset only
         // this venue's failure streak so a healthy sibling venue cannot mask an
@@ -569,6 +525,7 @@ impl Core {
                 snap.now_ms,
             )?;
             self.release_order_bookkeeping(&order, was_live, "reconcile cancel backstop")?;
+            self.clear_pending_escalation(&id);
             self.emit_order(&id);
         }
         // A terminal status the sweep just stamped (filled-without-gap,
@@ -600,13 +557,8 @@ impl Core {
                     self.persist_order(core_order_id)?;
                 }
                 crate::reconcile::ReconcileAction::MarkedForceClosed { core_order_id } => {
-                    // Ghost the venue never knew: detect_ghosts stamped ForceClosed
-                    // but left the money bookkeeping to the sweep — release exactly
-                    // once, fail-closed (a mismatch aborts, no silent stray holds).
-                    if let Some(order) = self.ome.get(core_order_id).cloned() {
-                        let was_live = live_before.contains(order.order_id.as_str());
-                        self.release_order_bookkeeping(&order, was_live, "reconcile")?;
-                    }
+                    // `detect_ghosts` already stamped ForceClosed and released
+                    // bookkeeping atomically; only persist the terminal order here.
                     self.persist_order(core_order_id)?;
                 }
                 crate::reconcile::ReconcileAction::FilledGap { .. } => {}
@@ -818,9 +770,14 @@ impl Core {
         if fills.is_empty() {
             return Vec::new();
         }
-        let mut verdicts: Vec<FoldVerdict> = Vec::with_capacity(fills.len());
+        let mut ordered: Vec<&crate::reconcile::VenueTrade> = fills.iter().collect();
+        // Sort chronologically with BUY before SELL on equal timestamp so
+        // out-of-order `/data/trades` batches (`[SELL@T2, BUY@T1]`) fold the
+        // opening BUY before the closing SELL instead of dropping the SELL.
+        ordered.sort_by_key(|t| (t.ts_ms, matches!(t.side, Side::Sell)));
+        let mut verdicts: Vec<FoldVerdict> = Vec::with_capacity(ordered.len());
         let mut mutated = false;
-        for t in fills {
+        for t in ordered {
             let acct_str = t.account.as_ref().map(|a| a.as_str());
             let fill_key = ReconDedupState::fill_key(
                 &t.trade_id,
@@ -1009,12 +966,7 @@ impl Core {
             .positions
             .apply_exit_fill(&position_id, size, t.price, fee_usd, role, Decimal::ZERO)
             .unwrap_or(Decimal::ZERO);
-        if remaining == Decimal::ZERO {
-            // F10: a manual full close must hit the SAME close ledger the
-            // engine's own fills do — TradeDb, strategy PnL, win/loss and
-            // the consecutive-loss breaker. `close()` removes the position
-            // from the book, so re-reporting the same trade cannot close
-            // it twice: that removal IS the idempotence guard.
+        if remaining < Decimal::new(1, 2) {
             if let Some(closed) = self.positions.close(
                 &position_id,
                 t.price,
@@ -1026,13 +978,27 @@ impl Core {
                 self.persist_positions();
                 self.on_position_closed(&closed, now_ms);
             }
-            // Belt and braces: this path can close without the OME ever
-            // issuing an order, and the pending-close reason must not
-            // outlive the position it belonged to (issue #190) — the
-            // reason is retired here even if no closed record came back.
             self.clear_exit_reason(&t.token_id);
         }
-        self.persist_positions();
+        let trade_key = if !t.trade_id.is_empty() {
+            t.trade_id.as_str()
+        } else {
+            t.tx_hash.as_deref().unwrap_or("")
+        };
+        if !trade_key.is_empty() {
+            self.ome.remember_external_trade(
+                trade_key,
+                &format!("recon:{}", t.venue_order_id),
+                size,
+                t.price,
+            );
+            let _ = self.persist_applied_journal();
+        }
+        if !self.config.mode.settles_locally() {
+            self.persist_positions_sync();
+        } else {
+            self.persist_positions();
+        }
         tracing::info!(
             token = %t.token_id,
             account = %account.as_str(),
@@ -1124,6 +1090,22 @@ impl Core {
             "external BUY reconciled — position rebuilt in the trade's OWN account (a timed-out place the venue really filled, #462)"
         );
         self.apply_delta_effects(d, now_ms);
+        // Record the external trade in `ome.applied` so a late WS fill or
+        // `bind_venue` for the same trade is deduplicated instead of double-booked.
+        let trade_key = if !t.trade_id.is_empty() {
+            t.trade_id.as_str()
+        } else {
+            t.tx_hash.as_deref().unwrap_or("")
+        };
+        if !trade_key.is_empty() {
+            self.ome.remember_external_trade(
+                trade_key,
+                &format!("recon:{}", t.venue_order_id),
+                t.size,
+                t.price,
+            );
+            let _ = self.persist_applied_journal();
+        }
         FoldVerdict::Folded {
             position: String::new(),
             account: account.clone(),

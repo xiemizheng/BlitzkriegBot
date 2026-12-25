@@ -22,12 +22,11 @@ impl Core {
         &self,
         req: &OrderRequest,
         entry_gates: bool,
+        now_ms: i64,
     ) -> AdmissionContext {
-        let is_hedge_exit = req.side == Side::Buy
-            && (req.internal_key.starts_with("exit-hedge:")
-                || req.internal_key.starts_with("exit-hedge-maker:")
-                || req.internal_key.starts_with("exit-hedge-escape:"));
-        let is_hedge_taker_rescue = self.is_hedge_taker_rescue(req) || is_hedge_exit;
+        let is_hedge_exit =
+            req.side == Side::Buy && crate::risk::is_hedge_exit_key(&req.internal_key);
+        let is_hedge_taker_rescue = self.is_hedge_taker_rescue(req, now_ms) || is_hedge_exit;
         let is_pair_strategy = req.strategy.starts_with("pair_")
             || self
                 .engine
@@ -51,6 +50,46 @@ impl Core {
                 .engine
                 .as_ref()
                 .is_some_and(|e| e.strategy_atomic_batch(strategy))
+    }
+
+    /// Count consecutive realized directional losses across ALL strategies for
+    /// `account_id` within a rolling 20-minute window, returning
+    /// `(consecutive_losses, distinct_strategies, latest_loss_exited_at_ms)`.
+    /// Ignores market-neutral pair/hedge collectors and `ExitReason::Merge`
+    /// accounting legs so normal pair merges never trip false loss streaks.
+    pub(crate) fn recent_directional_loss_streak(
+        &self,
+        account_id: &AccountId,
+        now_ms: i64,
+    ) -> (u32, usize, i64) {
+        const LOSS_STREAK_WINDOW_MS: i64 = 20 * 60 * 1_000;
+        let mut streak = 0u32;
+        let mut distinct_strategies: HashSet<&str> = HashSet::new();
+        let mut latest_loss_ms = 0i64;
+        for c in self.positions.closed_positions().iter().rev() {
+            if c.account_id != *account_id {
+                continue;
+            }
+            if c.exit_reason == ExitReason::Merge || self.is_pair_collector_strategy(&c.strategy) {
+                continue;
+            }
+            if now_ms > 0
+                && c.exited_at_ms > 0
+                && now_ms.saturating_sub(c.exited_at_ms) > LOSS_STREAK_WINDOW_MS
+            {
+                break;
+            }
+            if c.net_pnl_usd < Decimal::ZERO {
+                streak = streak.saturating_add(1);
+                distinct_strategies.insert(c.strategy.as_str());
+                if c.exited_at_ms > latest_loss_ms {
+                    latest_loss_ms = c.exited_at_ms;
+                }
+            } else {
+                break;
+            }
+        }
+        (streak, distinct_strategies.len(), latest_loss_ms)
     }
 
     /// Single authoritative remaining-time helper for Smart-Routing & Fair-Value
@@ -82,6 +121,49 @@ impl Core {
             })
     }
 
+    /// Universal Polymarket CLOB share-amplification guard for ALL Taker BUY
+    /// orders (entries, hedge exits, rescues, escalations, pair chases):
+    /// Polymarket FAK/FOK BUY orders sign `makerAmount = size * limit` USDC and
+    /// spend up to that USDC budget when price-improved, filling
+    /// `(size * limit) / best_ask` shares. Runs after account/breaker/collapse
+    /// gates and before any reservation or venue submission.
+    pub(super) fn check_taker_buy_share_amplification(
+        &self,
+        ctx: &AdmissionContext,
+        req: &OrderRequest,
+    ) -> CoreResult<()> {
+        if req.side == Side::Buy
+            && req.mode == FillPolicy::Taker
+            && let Some(best_ask) = self
+                .books
+                .get(&req.token_id)
+                .and_then(|b| b.best_ask())
+                .filter(|px| *px > Decimal::ZERO)
+        {
+            let implied_max_shares = (req.size * req.price) / best_ask;
+            let (max_over_ask, max_share_mult) = if ctx.is_hedge_exit {
+                (Decimal::new(5, 2), Decimal::new(125, 2))
+            } else {
+                (Decimal::new(15, 2), Decimal::from(3))
+            };
+            if req.price > best_ask + max_over_ask && implied_max_shares > req.size * max_share_mult
+            {
+                return Err(CoreError::new(
+                    CoreErrorCode::RiskRejected,
+                    format!(
+                        "taker_buy_share_amplification_guard: refusing Taker BUY on {} with limit {} vs best_ask {} (size {} could amplify to {} shares on FAK BUY)",
+                        req.token_id,
+                        req.price,
+                        best_ask,
+                        req.size,
+                        implied_max_shares.round_dp(2)
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Stage 1: read-only mode, maintenance window, microstructure toxicity,
     /// latency decay, entry slippage, and rejection cooldown.
     pub(super) fn stage_pre_flight_guards(
@@ -97,19 +179,50 @@ impl Core {
                  simulated fill is booked and no position is opened",
             ));
         }
+        // Hard market-expiry cutoff for ALL BUY orders (including hedge exits
+        // and rescues): once a binary round has reached or passed expiry, its
+        // order book collapses to dead-token dust (e.g. $0.001) and no BUY may
+        // ever be sent to the venue. Closing SELLs remain unaffected.
+        if req.side == Side::Buy {
+            if let Some(market) = self.engine.as_ref().and_then(|e| {
+                e.market_for_account_token(req.account_id.as_str(), &req.token_id)
+                    .or_else(|| e.market_for_token(&req.token_id))
+            }) && market.expires_at_ms > 0
+                && now_ms >= market.expires_at_ms
+            {
+                return Err(CoreError::new(
+                    CoreErrorCode::RiskRejected,
+                    format!(
+                        "market_expired_no_buy: refusing BUY on expired market {} (expires_at_ms={}, now_ms={}, strategy={})",
+                        req.token_id, market.expires_at_ms, now_ms, req.strategy
+                    ),
+                ));
+            }
+            if req.round_slot >= crate::round_id::VENUE_TS_FLOOR {
+                let dur_sec = self.round_family_of_token(req.account_id.as_str(), &req.token_id);
+                let round_end_ms = crate::round_id::round_end_ms(req.round_slot, dur_sec);
+                if round_end_ms > 0 && now_ms >= round_end_ms {
+                    return Err(CoreError::new(
+                        CoreErrorCode::RiskRejected,
+                        format!(
+                            "market_expired_no_buy: refusing BUY on expired round_slot {} (round_end_ms={}, dur_sec={}s, now_ms={}, strategy={})",
+                            req.round_slot, round_end_ms, dur_sec, now_ms, req.strategy
+                        ),
+                    ));
+                }
+            }
+        }
         // Scheduled venue maintenance-window guard: block new opening BUY
-        // entries during PreDrain / InWindow / PostCooldown; exits (SELL /
-        // close intents) and hedge taker rescues are never blocked.
-        if ctx.entry_gates && !ctx.is_hedge_taker_rescue {
+        // entries during PreDrain / InWindow / PostCooldown (including
+        // escalated opening entries); exits and hedge taker rescues are exempt.
+        if !ctx.is_hedge_taker_rescue {
             self.refuse_maintenance_entry(req, now_ms)?;
         }
-        // Microstructure Toxicity Guard & Latency Decay Penalty (Dec 14 CLOB
-        // anti-bagholder defense): opening BUY entries only — closes and
-        // market-neutral pair collectors (`pair_*` / `atomic_batch`) are NEVER
-        // blocked here.
+        // Microstructure Toxicity Guard & Latency Decay Penalty: opening BUY
+        // entries only — closes and market-neutral pair collectors are exempt.
         if ctx.entry_gates
             && req.side == Side::Buy
-            && !crate::risk::is_close_intent(&req.internal_key)
+            && !crate::risk::is_close_order(req)
             && !ctx.is_pair_strategy
             && let Some(book) = self.books.get(&req.token_id)
         {
@@ -157,12 +270,11 @@ impl Core {
             }
         }
         // Per-account close-only guardrail (SQLite `runtime.close_only`):
-        // blocks opening BUY entries while allowing SELL exits and hedge
-        // rescues.
-        if ctx.entry_gates
-            && req.side == Side::Buy
+        // blocks opening BUY entries (including escalated opening entries)
+        // while allowing SELL exits and verified hedge rescues.
+        if req.side == Side::Buy
             && !ctx.is_hedge_taker_rescue
-            && !crate::risk::is_close_intent(&req.internal_key)
+            && !crate::risk::is_close_order(req)
             && self.config.effective_close_only(req.account_id.as_str())
         {
             return Err(CoreError::new(
@@ -184,7 +296,7 @@ impl Core {
             .effective_max_slippage_tolerance(req.account_id.as_str());
         if ctx.entry_gates
             && !ctx.is_hedge_taker_rescue
-            && !crate::risk::is_close_intent(&req.internal_key)
+            && !crate::risk::is_close_order(req)
             && effective_max_slip > Decimal::ZERO
         {
             let ref_price = self
@@ -269,10 +381,9 @@ impl Core {
         // Gate 2: runtime account gate (single verb). Config posture is derived
         // into AccountGates at boot and on every config write
         // (`reconcile_config_gate_for`); `account_gate_permits` is the sole
-        // entry enforcement.
-        if !ctx.is_hedge_taker_rescue {
-            self.account_gate_permits(req, now_ms)?;
-        }
+        // entry enforcement. Verified hedge rescues still pass through here so
+        // `ConfigReadOnly` is never bypassed.
+        self.account_gate_permits(req, now_ms)?;
         // G5: a close settles into the book that PAID for the shares — a
         // close order naming another account is refused, never re-routed.
         self.refuse_cross_account_close(req)?;
@@ -295,6 +406,45 @@ impl Core {
         self.refuse_unsubscribed_duration(req)?;
         self.refuse_unsubscribed_asset(req)?;
         self.align_order_size_for_venue(req)?;
+        // Hard 1:1 share-match invariant for every synthetic hedge-exit BUY
+        // (`exit-hedge:`, `exit-hedge-maker:`, `exit-hedge-escape:`): a hedge
+        // leg must strictly match an open, non-expired opposite-leg position on
+        // the same `(account_id, condition_id)` and may NEVER buy more shares
+        // than the held leg it is hedging.
+        if ctx.is_hedge_exit {
+            let held_opposite_shares: Decimal = self
+                .positions
+                .open_positions()
+                .iter()
+                .filter(|p| {
+                    p.account_id == req.account_id
+                        && !req.condition_id.is_empty()
+                        && p.condition_id == req.condition_id
+                        && p.token_id != req.token_id
+                        && p.shares > Decimal::ZERO
+                        && (p.expires_at_ms == 0 || now_ms < p.expires_at_ms)
+                })
+                .map(|p| p.shares)
+                .sum();
+            if held_opposite_shares <= Decimal::ZERO {
+                return Err(CoreError::new(
+                    CoreErrorCode::RiskRejected,
+                    format!(
+                        "hedge_exit_no_held_leg: refusing hedge BUY for {} (condition={}, account={}) with no open non-expired opposite leg",
+                        req.token_id, req.condition_id, req.account_id
+                    ),
+                ));
+            }
+            if req.size > held_opposite_shares {
+                return Err(CoreError::new(
+                    CoreErrorCode::RiskRejected,
+                    format!(
+                        "hedge_exit_size_exceeds_held_shares: refusing hedge BUY size {} > held opposite shares {} (token={}, condition={})",
+                        req.size, held_opposite_shares, req.token_id, req.condition_id
+                    ),
+                ));
+            }
+        }
         // #202: the equity-relative per-order cap is a percentage of the account
         // AT SUBMISSION, so the gate is handed the live balance rather than a
         // remembered copy of it. E28: the account is the one the request names —
@@ -578,7 +728,7 @@ impl Core {
         if live_or_auto_route
             && is_hedge_req
             && !ctx.is_hedge_taker_rescue
-            && !self.is_naked_leg_requote(req)
+            && !self.is_naked_leg_requote(req, now_ms)
             && !crate::risk::is_close_intent(&req.internal_key)
         {
             if let Some(reason) = self
@@ -634,7 +784,7 @@ impl Core {
             && !is_atomic_batch
             && req.strategy != crate::service::helpers::ARB_STRATEGY
             && !ctx.is_hedge_taker_rescue
-            && !self.is_naked_leg_requote(req)
+            && !self.is_naked_leg_requote(req, now_ms)
             && !crate::risk::is_close_intent(&req.internal_key)
             && !req.condition_id.is_empty()
         {
@@ -768,7 +918,7 @@ impl Core {
                         .engine
                         .as_ref()
                         .is_some_and(|e| e.strategy_holds_to_settlement(&req.strategy)))
-                && (self.is_naked_leg_requote(req)
+                && (self.is_naked_leg_requote(req, now_ms)
                     || self.positions.open_positions().iter().any(|p| {
                         p.asset == req.asset
                             && p.condition_id == req.condition_id
@@ -809,7 +959,27 @@ impl Core {
                             && parse_direction(&o.direction) != direction
                     }))
             });
-        let same_dir_cap = self.config.positions.max_same_direction_per_round;
+        let (recent_loss_streak, distinct_loss_strategies, last_loss_at_ms) =
+            if !is_pair_or_arb && !is_operator_manual {
+                self.recent_directional_loss_streak(&req.account_id, now_ms)
+            } else {
+                (0, 0, 0)
+            };
+        let base_same_dir_cap = self.config.positions.max_same_direction_per_round;
+        let defensive_round_cap = self.spot_panic_guard.is_enabled()
+            && self.spot_panic_guard.auto_route_enabled()
+            && (self.spot_panic_guard.is_elevated()
+                || self.spot_panic_guard.market_pattern().is_defensive()
+                || self.spot_panic_guard.market_pattern()
+                    == crate::spot_panic::MarketPattern::Divergence
+                || self.spot_panic_guard.pattern_size_weight()
+                    <= crate::spot_panic::HIGH_VOL_WEIGHT_CAP
+                || recent_loss_streak >= 1);
+        let same_dir_cap = if base_same_dir_cap > 1 && defensive_round_cap {
+            1
+        } else {
+            base_same_dir_cap
+        };
         if same_dir_cap > 0 && !is_pair_or_arb && !is_operator_manual {
             let target_slot = if req.round_slot > 0 {
                 req.round_slot
@@ -910,6 +1080,39 @@ impl Core {
                         req.account_id,
                         direction.as_str(),
                         req.strategy
+                    ),
+                ));
+            }
+        }
+        // Cross-strategy consecutive-loss cooldown under Smart Routing: halts
+        // market-wide whipsaw cascades when 3+ directional losses occur across
+        // >= 2 distinct strategies within 20m (preserving KI-10 single-strategy
+        // isolation), pausing new directional entries for at least 1 round (5m).
+        if !is_pair_or_arb
+            && !is_operator_manual
+            && !ctx.is_hedge_taker_rescue
+            && self.spot_panic_guard.is_enabled()
+            && self.spot_panic_guard.auto_route_enabled()
+            && (self.config.positions.stop_loss_cooldown_sec > 0
+                || self.config.positions.loss_cooldown_sec > 0)
+            && recent_loss_streak >= 3
+            && distinct_loss_strategies >= 2
+            && last_loss_at_ms > 0
+        {
+            let cooldown_ms = self
+                .config
+                .positions
+                .stop_loss_cooldown_sec
+                .max(300)
+                .saturating_mul(1_000);
+            let until_ms = last_loss_at_ms.saturating_add(cooldown_ms);
+            if now_ms < until_ms {
+                let rem_secs = (until_ms.saturating_sub(now_ms) + 999) / 1_000;
+                return Err(CoreError::new(
+                    CoreErrorCode::RiskRejected,
+                    format!(
+                        "smart_route_loss_streak_cooldown: account `{}` hit {recent_loss_streak} consecutive directional losses across strategies — pausing directional entries for {rem_secs}s (strategy {})",
+                        req.account_id, req.strategy
                     ),
                 ));
             }
@@ -1304,7 +1507,7 @@ impl Core {
                             || o.mode != req.mode
                     })
                     .unwrap_or(true);
-                if self.is_naked_leg_requote(req) {
+                if self.is_naked_leg_requote(req, now_ms) {
                     if differs {
                         // Debounce passive Maker gap-fill price-jitter churn:
                         // keep the resting Maker order (and its queue priority)
@@ -1357,7 +1560,7 @@ impl Core {
                         }));
                     }
                 }
-            } else if self.is_naked_leg_requote(req) {
+            } else if self.is_naked_leg_requote(req, now_ms) {
                 tracing::info!(
                     strategy = %req.strategy,
                     token = %req.token_id,
@@ -1395,10 +1598,499 @@ mod tests {
             round_slot: 100,
             account_id: AccountId::from("default"),
         };
-        let ctx = core.build_admission_context(&req, true);
+        let ctx = core.build_admission_context(&req, true, 10_000);
         assert!(ctx.entry_gates);
         assert!(ctx.is_hedge_exit);
         assert!(ctx.is_hedge_taker_rescue);
         assert!(ctx.is_pair_strategy);
+    }
+
+    #[test]
+    fn stage_pre_flight_guards_blocks_post_expiry_buys_including_hedge_exits() {
+        let mut core = Core::new(crate::service::CoreConfig::default());
+        // Incident fixture: BTC 5m round 12:00-12:05 ET (slot = 1_798_131_600,
+        // end = 1_798_131_900_000), order arrives 6s after expiry at 1_798_131_906_000.
+        let round_slot = 1_798_131_600_i64;
+        let post_expiry_ms = 1_798_131_906_000_i64;
+        let before_expiry_ms = 1_798_131_890_000_i64;
+
+        let hedge_buy = OrderRequest {
+            token_id: "tok_btc_dn".into(),
+            condition_id: "cond_btc_5m".into(),
+            side: Side::Buy,
+            mode: FillPolicy::Taker,
+            price: Decimal::new(50, 2),
+            size: Decimal::from(10),
+            internal_key: "exit-hedge:default:tok_btc_up:StopLoss".into(),
+            strategy: "trend_follow".into(),
+            asset: "BTC".into(),
+            direction: "down".into(),
+            round_slot,
+            account_id: AccountId::from("default"),
+        };
+        let ctx = core.build_admission_context(&hedge_buy, true, before_expiry_ms);
+        let err = core
+            .stage_pre_flight_guards(&ctx, &hedge_buy, post_expiry_ms)
+            .unwrap_err();
+        assert_eq!(err.code, CoreErrorCode::RiskRejected);
+        assert!(
+            err.message.contains("market_expired_no_buy"),
+            "expected market_expired_no_buy, got: {}",
+            err.message
+        );
+        // Before expiry, the same hedge BUY passes stage 1.
+        core.stage_pre_flight_guards(&ctx, &hedge_buy, before_expiry_ms)
+            .expect("pre-expiry BUY must pass stage 1");
+
+        // Closing SELL after expiry is still allowed by stage 1.
+        let close_sell = OrderRequest {
+            side: Side::Sell,
+            internal_key: "exit:default:tok_btc_up:StopLoss".into(),
+            ..hedge_buy
+        };
+        let sell_ctx = core.build_admission_context(&close_sell, false, post_expiry_ms);
+        core.stage_pre_flight_guards(&sell_ctx, &close_sell, post_expiry_ms)
+            .expect("closing SELL must not be blocked by market_expired_no_buy");
+    }
+
+    #[test]
+    fn taker_buy_share_amplification_guard_blocks_wide_limit_over_live_ask() {
+        let mut core = Core::new(crate::service::CoreConfig::default());
+        core.book_snapshot(
+            "tok_btc_up",
+            vec![(Decimal::new(4, 2), Decimal::from(50))],
+            vec![(Decimal::new(5, 2), Decimal::from(500))],
+            10_000,
+        );
+        // Limit 0.99 on a 0.05 ask would let Polymarket FAK spend $9.90 / $0.05 = 198 shares
+        // for a 10-share order — must be hard-rejected even for hedge exits.
+        let wide_hedge = OrderRequest {
+            token_id: "tok_btc_up".into(),
+            condition_id: "cond_btc".into(),
+            side: Side::Buy,
+            mode: FillPolicy::Taker,
+            price: Decimal::new(99, 2),
+            size: Decimal::from(10),
+            internal_key: "exit-hedge:default:tok_btc_dn:ThesisDeathExit".into(),
+            strategy: "early_impulse_5m_taker".into(),
+            asset: "BTC".into(),
+            direction: "up".into(),
+            round_slot: 0,
+            account_id: AccountId::from("default"),
+        };
+        let ctx = core.build_admission_context(&wide_hedge, true, 10_000);
+        let err = core
+            .check_taker_buy_share_amplification(&ctx, &wide_hedge)
+            .unwrap_err();
+        assert_eq!(err.code, CoreErrorCode::RiskRejected);
+        assert!(
+            err.message.contains("taker_buy_share_amplification_guard"),
+            "expected share amplification refusal, got: {}",
+            err.message
+        );
+
+        // Tight limit ($0.07 on $0.05 ask -> +2c <= 5c) passes the guard.
+        let tight_hedge = OrderRequest {
+            price: Decimal::new(7, 2),
+            ..wide_hedge
+        };
+        core.check_taker_buy_share_amplification(&ctx, &tight_hedge)
+            .expect("tight Taker BUY limit within 5c of ask must pass");
+    }
+
+    #[test]
+    fn hedge_exit_enforces_strict_1_to_1_share_match_against_held_opposite_leg() {
+        let mut core = Core::new(crate::service::CoreConfig::default());
+        core.accounts.active_ledger_mut().seed(Decimal::from(100));
+        let mut req = OrderRequest {
+            token_id: "tok_btc_up".into(),
+            condition_id: "cond_btc".into(),
+            side: Side::Buy,
+            mode: FillPolicy::Taker,
+            price: Decimal::new(20, 2),
+            size: Decimal::from(5),
+            internal_key: "exit-hedge:default:tok_btc_dn:StopLoss".into(),
+            strategy: "early_impulse_5m_taker".into(),
+            asset: "BTC".into(),
+            direction: "up".into(),
+            round_slot: 0,
+            account_id: AccountId::from("default"),
+        };
+        let ctx = core.build_admission_context(&req, true, 10_000);
+        // No open opposite leg -> refused.
+        let err = core
+            .stage_account_and_venue_gates(&ctx, &mut req, 10_000)
+            .unwrap_err();
+        assert!(
+            err.message.contains("hedge_exit_no_held_leg"),
+            "expected hedge_exit_no_held_leg, got: {}",
+            err.message
+        );
+
+        // Open 5 shares of Down on cond_btc.
+        let pos = core.positions.open(
+            crate::position::OpenParams {
+                strategy: "early_impulse_5m_taker".into(),
+                asset: "BTC".into(),
+                direction: SignalDirection::Down,
+                token_id: "tok_btc_dn".into(),
+                partner_token_id: "tok_btc_up".into(),
+                condition_id: "cond_btc".into(),
+                entry_price: Decimal::new(80, 2),
+                was_maker: false,
+                expires_at_ms: 300_000,
+                round_slot: 0,
+                round_duration_sec: 300,
+                target_exit_price: None,
+                account_id: AccountId::from("default"),
+                venue: "polymarket".into(),
+            },
+            1_000,
+        );
+        core.positions.apply_entry_fill(
+            &pos.id,
+            Decimal::from(5),
+            Decimal::new(80, 2),
+            Decimal::ZERO,
+            OrderRole::Taker,
+        );
+
+        // Requesting 10 hedge shares against 5 held shares -> refused.
+        let mut oversized = OrderRequest {
+            size: Decimal::from(10),
+            ..req.clone()
+        };
+        let err2 = core
+            .stage_account_and_venue_gates(&ctx, &mut oversized, 10_000)
+            .unwrap_err();
+        assert!(
+            err2.message.contains("hedge_exit_size_exceeds_held_shares"),
+            "expected hedge_exit_size_exceeds_held_shares, got: {}",
+            err2.message
+        );
+
+        // Requesting exact 5 hedge shares against 5 held shares -> admitted.
+        core.stage_account_and_venue_gates(&ctx, &mut req, 10_000)
+            .expect("1:1 share-matched hedge BUY must pass");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_closed_directional_trade(
+        core: &mut Core,
+        strategy: &str,
+        asset: &str,
+        condition_id: &str,
+        entry_px: Decimal,
+        exit_px: Decimal,
+        reason: ExitReason,
+        exited_at_ms: i64,
+    ) {
+        let pos = core.positions.open(
+            crate::position::OpenParams {
+                strategy: strategy.into(),
+                asset: asset.into(),
+                direction: SignalDirection::Up,
+                token_id: format!("tok_{asset}_{condition_id}"),
+                partner_token_id: format!("tok_{asset}_{condition_id}_opp"),
+                condition_id: condition_id.into(),
+                entry_price: entry_px,
+                was_maker: false,
+                expires_at_ms: exited_at_ms + 300_000,
+                round_slot: 0,
+                round_duration_sec: 300,
+                target_exit_price: None,
+                account_id: AccountId::from("default"),
+                venue: "polymarket".into(),
+            },
+            exited_at_ms - 30_000,
+        );
+        core.positions.apply_entry_fill(
+            &pos.id,
+            Decimal::from(10),
+            entry_px,
+            Decimal::ZERO,
+            OrderRole::Taker,
+        );
+        core.positions
+            .close(&pos.id, exit_px, reason, false, exited_at_ms, "venue");
+    }
+
+    #[test]
+    fn smart_route_adaptive_round_cap_tightens_to_one_after_recent_loss() {
+        let mut cfg = crate::service::CoreConfig::default();
+        cfg.positions.max_same_direction_per_round = 2;
+        cfg.positions.stop_loss_cooldown_sec = 0;
+        cfg.positions.loss_cooldown_sec = 0;
+        cfg.positions.exit_cooldown_sec = 0;
+        cfg.positions.asset_cooldown_sec = 0;
+        let mut core = Core::new(cfg);
+        core.spot_panic_guard.set_auto_route(true);
+
+        let slot = 1_798_140_000_i64;
+        let now_ms = slot * 1_000 + 60_000;
+
+        // Open 1 active BTC UP position in this round.
+        let pos = core.positions.open(
+            crate::position::OpenParams {
+                strategy: "btc_vol_breakout_5m_taker".into(),
+                asset: "BTC".into(),
+                direction: SignalDirection::Up,
+                token_id: "tok_btc_up".into(),
+                partner_token_id: "tok_btc_dn".into(),
+                condition_id: "cond_btc_round".into(),
+                entry_price: Decimal::new(82, 2),
+                was_maker: false,
+                expires_at_ms: (slot + 300) * 1_000,
+                round_slot: slot,
+                round_duration_sec: 300,
+                target_exit_price: None,
+                account_id: AccountId::from("default"),
+                venue: "polymarket".into(),
+            },
+            now_ms - 5_000,
+        );
+        core.positions.apply_entry_fill(
+            &pos.id,
+            Decimal::from(10),
+            Decimal::new(82, 2),
+            Decimal::ZERO,
+            OrderRole::Taker,
+        );
+
+        let eth_req = OrderRequest {
+            token_id: "tok_eth_up".into(),
+            condition_id: "cond_eth_round".into(),
+            side: Side::Buy,
+            mode: FillPolicy::Taker,
+            price: Decimal::new(82, 2),
+            size: Decimal::from(10),
+            internal_key: "eth_up_test".into(),
+            strategy: "btc_vol_breakout_5m_taker".into(),
+            asset: "ETH".into(),
+            direction: "up".into(),
+            round_slot: slot,
+            account_id: AccountId::from("default"),
+        };
+        let ctx = core.build_admission_context(&eth_req, true, now_ms);
+
+        // Clean state (0 recent losses): base cap 2 allows 2nd same-direction position.
+        core.stage_entry_risk_and_smart_route(&ctx, &eth_req, now_ms)
+            .expect("clean state should allow 2nd same-direction entry under cap=2");
+
+        // Record 1 directional loss 2 minutes ago on SOL (earlier round).
+        record_closed_directional_trade(
+            &mut core,
+            "elevated_vol_breakout_maker",
+            "SOL",
+            "cond_sol_prev",
+            Decimal::new(85, 2),
+            Decimal::new(60, 2),
+            ExitReason::StopLoss,
+            now_ms - 120_000,
+        );
+
+        // Now adaptive cap tightens from 2 -> 1, blocking the 2nd correlated entry.
+        let err = core
+            .stage_entry_risk_and_smart_route(&ctx, &eth_req, now_ms)
+            .unwrap_err();
+        assert!(
+            err.message.contains("same_direction_round_cap"),
+            "expected adaptive same_direction_round_cap after recent loss, got: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn smart_route_cross_strategy_loss_streak_cooldown_halts_cascade_and_ignores_merges() {
+        let mut cfg = crate::service::CoreConfig::default();
+        cfg.positions.stop_loss_cooldown_sec = 60;
+        cfg.positions.loss_cooldown_sec = 0;
+        cfg.positions.exit_cooldown_sec = 0;
+        cfg.positions.asset_cooldown_sec = 0;
+        let mut core = Core::new(cfg);
+        core.spot_panic_guard.set_auto_route(true);
+
+        let base_ms = 1_798_150_000_000_i64;
+        // 3 consecutive directional losses across 3 different strategies within 6 minutes.
+        record_closed_directional_trade(
+            &mut core,
+            "btc_vol_breakout_5m_taker",
+            "BTC",
+            "cond_1",
+            Decimal::new(86, 2),
+            Decimal::new(60, 2),
+            ExitReason::StopLoss,
+            base_ms,
+        );
+        record_closed_directional_trade(
+            &mut core,
+            "elevated_vol_breakout_maker",
+            "ETH",
+            "cond_2",
+            Decimal::new(85, 2),
+            Decimal::new(58, 2),
+            ExitReason::StopLoss,
+            base_ms + 120_000,
+        );
+        record_closed_directional_trade(
+            &mut core,
+            "early_impulse_5m_taker",
+            "SOL",
+            "cond_3",
+            Decimal::new(78, 2),
+            Decimal::new(50, 2),
+            ExitReason::StopLoss,
+            base_ms + 240_000,
+        );
+        // A merge accounting leg must NOT reset or perturb the directional loss streak.
+        record_closed_directional_trade(
+            &mut core,
+            "pair_passive_5m_maker",
+            "XRP",
+            "cond_merge",
+            Decimal::new(60, 2),
+            Decimal::new(50, 2),
+            ExitReason::Merge,
+            base_ms + 250_000,
+        );
+
+        let check_ms = base_ms + 360_000; // 120s after 3rd loss (< 300s cross-strategy cooldown)
+        let (streak, distinct, latest_ms) =
+            core.recent_directional_loss_streak(&AccountId::from("default"), check_ms);
+        assert_eq!(streak, 3);
+        assert_eq!(distinct, 3);
+        assert_eq!(latest_ms, base_ms + 240_000);
+
+        let req = OrderRequest {
+            token_id: "tok_xrp_up".into(),
+            condition_id: "cond_xrp_next".into(),
+            side: Side::Buy,
+            mode: FillPolicy::Taker,
+            price: Decimal::new(82, 2),
+            size: Decimal::from(10),
+            internal_key: "xrp_next".into(),
+            strategy: "sol_xrp_late_confirm_taker".into(),
+            asset: "XRP".into(),
+            direction: "up".into(),
+            round_slot: (check_ms / 1_000 / 300) * 300,
+            account_id: AccountId::from("default"),
+        };
+        let ctx = core.build_admission_context(&req, true, check_ms);
+        let err = core
+            .stage_entry_risk_and_smart_route(&ctx, &req, check_ms)
+            .unwrap_err();
+        assert!(
+            err.message.contains("smart_route_loss_streak_cooldown"),
+            "expected smart_route_loss_streak_cooldown, got: {}",
+            err.message
+        );
+
+        // Once 300s elapse after the 3rd loss, cooldown expires and entries resume.
+        let after_cooldown_ms = base_ms + 240_000 + 301_000;
+        core.stage_entry_risk_and_smart_route(&ctx, &req, after_cooldown_ms)
+            .expect("entry should be admitted after 300s cross-strategy cooldown expires");
+
+        // A winning directional trade immediately resets the loss streak to 0.
+        record_closed_directional_trade(
+            &mut core,
+            "sol_xrp_late_confirm_taker",
+            "XRP",
+            "cond_win",
+            Decimal::new(82, 2),
+            Decimal::new(100, 2),
+            ExitReason::TakeProfit,
+            after_cooldown_ms + 10_000,
+        );
+        let (streak_after_win, _, _) = core.recent_directional_loss_streak(
+            &AccountId::from("default"),
+            after_cooldown_ms + 20_000,
+        );
+        assert_eq!(streak_after_win, 0);
+    }
+
+    #[test]
+    fn post_loss_sizing_throttle_scales_down_on_loss_streak() {
+        let mut core = Core::new(crate::service::CoreConfig::default());
+        core.set_balance(Decimal::from(1000));
+        core.spot_panic_guard.set_auto_route(true);
+
+        let now_ms = 1_798_160_000_000_i64;
+        let slot = (now_ms / 1_000 / 300) * 300;
+        let base_req = OrderRequest {
+            token_id: "tok_btc_scale".into(),
+            condition_id: "cond_btc_scale".into(),
+            side: Side::Buy,
+            mode: FillPolicy::Taker,
+            price: Decimal::new(82, 2),
+            size: Decimal::from(100),
+            internal_key: "scale_test".into(),
+            strategy: "btc_vol_breakout_5m_taker".into(),
+            asset: "BTC".into(),
+            direction: "up".into(),
+            round_slot: slot,
+            account_id: AccountId::from("default"),
+        };
+
+        // 0 recent losses -> baseline size.
+        let mut r0 = base_req.clone();
+        assert!(core.apply_tiered_quant_sizing(
+            &mut r0,
+            "btc_vol_breakout_5m_taker",
+            100,
+            true,
+            now_ms
+        ));
+
+        // 1 recent loss -> strictly smaller than 0-loss size (0.75x throttle + disables clean floor boost).
+        record_closed_directional_trade(
+            &mut core,
+            "btc_vol_breakout_5m_taker",
+            "ETH",
+            "cond_l1",
+            Decimal::new(85, 2),
+            Decimal::new(60, 2),
+            ExitReason::StopLoss,
+            now_ms - 60_000,
+        );
+        let mut r1 = base_req.clone();
+        assert!(core.apply_tiered_quant_sizing(
+            &mut r1,
+            "btc_vol_breakout_5m_taker",
+            100,
+            true,
+            now_ms
+        ));
+        assert!(
+            r1.size < r0.size,
+            "1 recent loss must throttle size below clean baseline ({} vs {})",
+            r1.size,
+            r0.size
+        );
+
+        // 2 recent losses -> strictly smaller than 1-loss size (0.50x throttle).
+        record_closed_directional_trade(
+            &mut core,
+            "elevated_vol_breakout_maker",
+            "SOL",
+            "cond_l2",
+            Decimal::new(85, 2),
+            Decimal::new(60, 2),
+            ExitReason::StopLoss,
+            now_ms - 30_000,
+        );
+        let mut r2 = base_req;
+        assert!(core.apply_tiered_quant_sizing(
+            &mut r2,
+            "btc_vol_breakout_5m_taker",
+            100,
+            true,
+            now_ms
+        ));
+        assert!(
+            r2.size < r1.size,
+            "2 recent losses must throttle size below 1-loss size ({} vs {})",
+            r2.size,
+            r1.size
+        );
     }
 }

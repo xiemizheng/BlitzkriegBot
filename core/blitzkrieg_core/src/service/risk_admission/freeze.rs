@@ -60,6 +60,7 @@ impl VenueHalts {
     /// venue halt 没有时钟驱动的失效：它只由「恢复健康」或操作员解除。
     /// 所以 `until_ms` 恒为 `None` —— 一个 venue 的故障不会自己变好，给个
     /// 倒计时反而是编造一个没人观测过的恢复时间。
+    #[allow(dead_code)]
     pub(crate) fn halt(&mut self, venue: &str, reason: String, now_ms: i64) -> bool {
         if venue.is_empty() {
             // 空 venue 不是「未知 venue 的 halt」—— 它是一个没有身份的失败，
@@ -352,7 +353,7 @@ impl Core {
                 let existing_live = existing
                     .expires_at_ms
                     .is_none_or(|expires| now_ms < expires);
-                existing_live && reason_kind.priority() > existing.reason_kind.priority()
+                !existing_live || reason_kind.priority() > existing.reason_kind.priority()
             }
         };
         if !should_set {
@@ -462,7 +463,7 @@ impl Core {
     /// 删读时重闩、重启/解冻后当日不再自动重触发」。
     pub(crate) fn account_gate_permits(&self, req: &OrderRequest, now_ms: i64) -> CoreResult<()> {
         let account_id = req.account_id.as_str();
-        let is_close = crate::risk::is_close_intent(&req.internal_key);
+        let is_close = crate::risk::is_close_order(req) || self.is_hedge_taker_rescue(req, now_ms);
 
         // 进程级全局熔断：对每个账户的新单都拒，平仓永远放行。
         if let Some(gate) = self.account_gate(GLOBAL_KILL_ACCOUNT)
@@ -475,20 +476,6 @@ impl Core {
                 format!(
                     "kill switch active ({}) - new orders refused on all accounts, exits keep flowing",
                     gate.reason
-                ),
-            ));
-        }
-
-        // #277: fail-closed on persistence faults (ledger journal / order log /
-        // applied-fill idempotency log write failure). New entries are refused
-        // with `RiskRejected` while exits keep flowing so held positions are
-        // never trapped.
-        if !is_close && let Some(fault) = self.persistence_fault_reason(account_id) {
-            return Err(CoreError::new(
-                CoreErrorCode::RiskRejected,
-                format!(
-                    "account `{account_id}` persistence fault ({fault} write failed) — \
-                     account marked non-durable; new entries refused (fail-closed, exits keep flowing)"
                 ),
             ));
         }
@@ -637,6 +624,7 @@ impl Core {
     /// 闸门，优先级最低，仅在账户当前无同等或更高优先级闸门时上锁；场地
     /// 健康探针可解（仅此一条），`Manual`/`DailyLoss` 绝不自解。不登记任何
     /// 持久态。
+    #[allow(dead_code)]
     pub(crate) fn freeze_account_auto(
         &mut self,
         account: &str,
@@ -867,6 +855,7 @@ impl Core {
     /// `engine.stats.tradingFrozen.reason` already carries this message for the
     /// panel's freeze banner. Overwriting the slot here is what would make it
     /// show a paraphrase instead of the error an operator has to act on.
+    #[allow(dead_code)]
     pub(crate) fn freeze_trading(&mut self, reason: String, now_ms: i64) {
         if self.risk.is_killed() {
             return; // already frozen - do not re-alarm on every rejection

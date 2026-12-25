@@ -60,13 +60,6 @@ fn insufficient_position_err() -> crate::model::CoreError {
     )
 }
 
-fn sweep_err() -> crate::model::CoreError {
-    crate::model::CoreError::new(
-        blitzkrieg_market_api::CoreErrorCode::VenueError,
-        "sweep timed out",
-    )
-}
-
 /// A close intent refused with "Insufficient position" is BENIGN bookkeeping
 /// drift (the timed-out exit POST actually filled): it must not feed either
 /// freeze streak, however many times it repeats — the account keeps trading.
@@ -131,11 +124,10 @@ fn open_intent_insufficient_position_still_counts() {
         c.reject_live_result(&id, Some(insufficient_position_err()), i * 1_000 + 100)
             .unwrap();
     }
+    // Loss-only freeze policy: venue rejection streaks are alert-only.
     assert!(
-        c.account_freeze_reason("default", now_ms())
-            .is_some_and(|r| r.contains("consecutive venue rejections")),
-        // Static message: same CodeQL cleartext-logging family as above.
-        "an open intent's refusal streak must still freeze the account"
+        c.account_freeze_reason("default", now_ms()).is_none(),
+        "venue rejection streak must not freeze the account"
     );
 }
 
@@ -207,13 +199,15 @@ fn pending_entry_venue_rejection_reverts_speculative_placed_count() {
 #[test]
 fn auto_frozen_account_lifted_when_venue_accepts() {
     let mut c = venue_bound_fixture();
-    for i in 0..SWEEP_FAILURE_FREEZE as i64 {
-        c.on_venue_reconcile_failed("polymarket", sweep_err(), 1_000 + i * 100);
-    }
+    c.freeze_account_auto(
+        "poly-acct",
+        "synthetic auto-freeze for self-heal verification".to_string(),
+        Some("polymarket"),
+        1_200,
+    );
     assert!(
         c.account_freeze_reason("poly-acct", now_ms()).is_some(),
-        // Static message: same CodeQL cleartext-logging family as above.
-        "precondition: 3 sweep failures auto-froze poly-acct"
+        "precondition: synthetic auto-freeze active on poly-acct"
     );
     // A close flows through the freeze (the #174 hatch) and the venue takes it.
     let mut close = close_req("flatten:manual:tok");
@@ -558,4 +552,58 @@ fn unfreeze_does_not_emit_risk_rejected_alert() {
         !codes.contains(&blitzkrieg_market_api::CoreErrorCode::RiskRejected),
         "unfreeze must not emit RiskRejected: {codes:?}"
     );
+}
+
+#[test]
+fn expired_timed_gate_never_blocks_subsequent_gates() {
+    let mut c = core();
+    let t0 = 1_700_000_000_000;
+    let expires = t0 + 60_000;
+    assert!(c.set_account_gate(
+        "default",
+        "daily loss cap".into(),
+        GateReason::DailyLoss,
+        Some(expires),
+        "risk",
+        t0,
+        None,
+    ));
+    // Once the timed gate has expired (`now_ms >= expires`), BOTH lower-priority
+    // (`VenueRejection`) and higher-priority (`Manual`) gates must be writable.
+    assert!(
+        c.set_account_gate(
+            "default",
+            "venue rejecting".into(),
+            GateReason::VenueRejection,
+            None,
+            "auto",
+            expires + 1_000,
+            Some("polymarket"),
+        ),
+        "expired DailyLoss must not swallow subsequent VenueRejection gate"
+    );
+    assert!(
+        c.set_account_gate(
+            "default",
+            "operator freeze".into(),
+            GateReason::Manual,
+            None,
+            "operator",
+            expires + 2_000,
+            None,
+        ),
+        "Manual gate must override VenueRejection after expired gate"
+    );
+}
+
+#[test]
+fn forged_buy_with_exit_prefix_cannot_bypass_kill_switch() {
+    let mut c = core();
+    c.freeze_account_manual("default", "manual pause".into());
+    let mut forged_buy = close_req("flatten:forged");
+    forged_buy.side = Side::Buy;
+    let err = c
+        .place(forged_buy, 0, now_ms())
+        .expect_err("Side::Buy with flatten: prefix must NOT bypass manual account freeze");
+    assert_eq!(err.code, blitzkrieg_market_api::CoreErrorCode::AccountLimit);
 }

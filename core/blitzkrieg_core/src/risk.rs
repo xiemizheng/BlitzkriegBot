@@ -10,6 +10,26 @@ use crate::model::{CoreError, CoreErrorCode, CoreResult, OrderRequest, Side};
 use rust_decimal::Decimal;
 use std::collections::HashMap;
 
+/// Hard minimum BUY limit price (`$0.03`): blocks post-expiry / dead-book
+/// dust-token buys (e.g. `$0.001`–`$0.02` losing binary legs) where
+/// fixed-notional sizing divides by a near-zero price and explodes share
+/// counts, and where Polymarket crypto taker fees still apply on worthless
+/// outcomes. Applies to ALL `Side::Buy` orders (strategies, manual orders,
+/// and synthetic hedge exits); closing SELLs remain allowed down to
+/// `RiskConfig.min_price` (`$0.01`) so exits are never trapped.
+pub const MIN_BUY_PRICE_FLOOR: Decimal = rust_decimal_macros::dec!(0.03);
+
+/// Maximum share-count multiplier relative to account cash equity for
+/// non-exposure-reducing `Side::Buy` orders (`max(equity_usd * 4, 50)`).
+/// Blocks inverse-price share explosions (e.g. `$10 / $0.001 = 9,900` shares
+/// on a `$22.52` account) while allowing normal `$0.25+` binary tickets.
+pub const MAX_BUY_SHARES_EQUITY_MULT: Decimal = rust_decimal_macros::dec!(4);
+
+/// Minimum share-count ceiling floor when `equity_usd > 0`, ensuring small
+/// accounts (e.g. `$4.80`–`$12.50`) can still place standard `5..50`-share
+/// orders while blocking runaway hundreds/thousands-of-share orders.
+pub const MIN_BUY_SHARE_CEILING: Decimal = rust_decimal_macros::dec!(50);
+
 /// The internal-key prefixes that name a CLOSING intent: an automated exit, a
 /// strategy close, a manual flatten or the residual backstop. This is the ONE
 /// definition — the placement path (`service::is_close_intent`) delegates here,
@@ -27,24 +47,36 @@ pub fn is_close_intent(internal_key: &str) -> bool {
         // a re-keyed leg must not lose the close-intent status the original
         // exit key carried.
         || internal_key.starts_with("exit-escalated:")
-        // Smart Synthetic Hedge Exit ("用对冲来止损"): BUYing the opposite
-        // binary leg (either Taker `exit-hedge:` or resting 0%-fee profit-side
-        // Maker `exit-hedge-maker:`) to lock `$1.00` settlement reduces
-        // directional exposure to zero just like a closing SELL, so it keeps
-        // every close hatch.
+        // Smart Synthetic Hedge Exit: BUYing the opposite binary leg
+        // (Taker `exit-hedge:`, profit Maker `exit-hedge-maker:`, or hollow-book
+        // Maker escape `exit-hedge-escape:`) to lock settlement reduces
+        // directional exposure to zero just like a closing SELL.
         || internal_key.starts_with("exit-hedge:")
         || internal_key.starts_with("exit-hedge-maker:")
+        || internal_key.starts_with("exit-hedge-escape:")
+        || internal_key.starts_with("exit-ev:")
 }
 
-/// True when this request only REDUCES exposure. The kernel cannot see the
-/// book from here, so a SELL is only trusted as a close when its intent key
-/// says so; a synthetic hedge-exit BUY (`exit-hedge:` / `exit-hedge-maker:`)
-/// likewise locks a complete binary set and reduces directional exposure to zero.
-fn closes_exposure(req: &OrderRequest) -> bool {
+/// True when `internal_key` belongs to a synthetic hedge-exit BUY leg.
+pub fn is_hedge_exit_key(internal_key: &str) -> bool {
+    internal_key.starts_with("exit-hedge:")
+        || internal_key.starts_with("exit-hedge-maker:")
+        || internal_key.starts_with("exit-hedge-escape:")
+}
+
+/// True when `req` is a valid exposure-reducing close order: either a closing
+/// `Side::Sell` with a close-intent key, or a synthetic hedge-exit `Side::Buy`
+/// (which is independently verified against an open opposite leg in the
+/// admission pipeline). Prevents forged `Side::Buy` orders carrying `exit:` or
+/// `flatten:` prefixes from bypassing entry gates.
+pub fn is_close_order(req: &OrderRequest) -> bool {
     (req.side == Side::Sell && is_close_intent(&req.internal_key))
-        || (req.side == Side::Buy
-            && (req.internal_key.starts_with("exit-hedge:")
-                || req.internal_key.starts_with("exit-hedge-maker:")))
+        || (req.side == Side::Buy && is_hedge_exit_key(&req.internal_key))
+}
+
+/// True when this request only REDUCES exposure.
+fn closes_exposure(req: &OrderRequest) -> bool {
+    is_close_order(req)
 }
 
 #[derive(Debug, Clone)]
@@ -580,11 +612,36 @@ impl RiskGate {
                 ),
             ));
         }
+        if req.side == Side::Buy && req.price < MIN_BUY_PRICE_FLOOR {
+            return Err(CoreError::new(
+                CoreErrorCode::RiskRejected,
+                format!(
+                    "buy_dust_price_floor: BUY price {} below minimum floor {}",
+                    req.price, MIN_BUY_PRICE_FLOOR
+                ),
+            ));
+        }
         if req.size <= Decimal::ZERO {
             return Err(CoreError::new(
                 CoreErrorCode::RiskRejected,
                 "size must be positive",
             ));
+        }
+        if req.side == Side::Buy && !exposure_reducing && equity_usd > Decimal::ZERO {
+            let max_shares = (equity_usd * MAX_BUY_SHARES_EQUITY_MULT).max(MIN_BUY_SHARE_CEILING);
+            if req.size > max_shares {
+                return Err(CoreError::new(
+                    CoreErrorCode::RiskRejected,
+                    format!(
+                        "buy_share_explosion_cap: BUY size {} exceeds max {} shares for equity {} (mult={}x, floor={})",
+                        req.size,
+                        max_shares,
+                        equity_usd,
+                        MAX_BUY_SHARES_EQUITY_MULT,
+                        MIN_BUY_SHARE_CEILING
+                    ),
+                ));
+            }
         }
         // Notional cap applies to new BUY commitment; SELL and exposure-reducing
         // hedge rescue BUYs are exempt so a naked pair leg is never trapped or
@@ -968,6 +1025,80 @@ mod tests {
         // this table must not invent an explanation for it.
         assert!(hot_reload_refusal("maxOrderNotionalUsd").is_none());
         assert!(hot_reload_refusal("aKnobThatDoesNotExist").is_none());
+    }
+
+    #[test]
+    fn buy_dust_price_floor_blocks_all_buys_below_three_cents_but_allows_closing_sells() {
+        let g = RiskGate::new(RiskConfig::default());
+        // Live incident: BUY @ $0.001 (dust losing binary leg after expiry).
+        for (key, exempt) in [
+            ("k", false),
+            ("exit-hedge:tok:StopLoss", false),
+            ("exit-hedge-maker:tok:TakeProfit", false),
+            ("gap-fill-taker:tok", true),
+        ] {
+            for price in [dec!(0.001), dec!(0.01), dec!(0.029)] {
+                let mut r = req(Side::Buy, price, dec!(10));
+                r.internal_key = key.into();
+                let err = g
+                    .check_with_equity_exempt(&r, dec!(22.52), exempt)
+                    .unwrap_err();
+                assert_eq!(err.code, CoreErrorCode::RiskRejected);
+                assert!(
+                    err.message.contains("buy_dust_price_floor"),
+                    "expected buy_dust_price_floor for key={key} price={price}, got: {}",
+                    err.message
+                );
+            }
+        }
+        // Exactly at MIN_BUY_PRICE_FLOOR ($0.03) is allowed.
+        g.check_with_equity(&req(Side::Buy, MIN_BUY_PRICE_FLOOR, dec!(10)), dec!(22.52))
+            .unwrap();
+        // Closing SELLs remain allowed below $0.03 (e.g. $0.01) so exits are never trapped.
+        let mut close_sell = req(Side::Sell, dec!(0.01), dec!(10));
+        close_sell.internal_key = "exit:tok:StopLoss".into();
+        g.check_with_equity(&close_sell, dec!(22.52)).unwrap();
+    }
+
+    #[test]
+    fn buy_share_explosion_cap_blocks_runaway_shares_but_preserves_normal_and_hedge_orders() {
+        let g = RiskGate::new(RiskConfig {
+            max_order_notional: dec!(1000),
+            ..Default::default()
+        });
+        // Live incident: 9,900 shares on $22.52 equity (cap = max(22.52*4, 50) = 90.08).
+        let err = g
+            .check_with_equity(&req(Side::Buy, dec!(0.05), dec!(9900)), dec!(22.52))
+            .unwrap_err();
+        assert_eq!(err.code, CoreErrorCode::RiskRejected);
+        assert!(
+            err.message.contains("buy_share_explosion_cap"),
+            "expected buy_share_explosion_cap, got: {}",
+            err.message
+        );
+        // Just over the cap (91 > 90.08) is rejected; within cap (90 <= 90.08) passes.
+        assert!(
+            g.check_with_equity(&req(Side::Buy, dec!(0.05), dec!(91)), dec!(22.52))
+                .is_err()
+        );
+        g.check_with_equity(&req(Side::Buy, dec!(0.05), dec!(90)), dec!(22.52))
+            .unwrap();
+        // Small account ($4.80): floor of 50 shares preserves normal 10..50 share tickets.
+        g.check_with_equity(&req(Side::Buy, dec!(0.40), dec!(10)), dec!(4.80))
+            .unwrap();
+        g.check_with_equity(&req(Side::Buy, dec!(0.05), dec!(50)), dec!(4.80))
+            .unwrap();
+        assert!(
+            g.check_with_equity(&req(Side::Buy, dec!(0.05), dec!(51)), dec!(4.80))
+                .is_err()
+        );
+        // Exposure-reducing hedge BUY (above $0.03 floor) is exempt from the share cap.
+        let mut hedge = req(Side::Buy, dec!(0.20), dec!(120));
+        hedge.internal_key = "exit-hedge:tok:StopLoss".into();
+        g.check_with_equity(&hedge, dec!(22.52)).unwrap();
+        // Unknown equity (0) stays inert.
+        g.check_with_equity(&req(Side::Buy, dec!(0.05), dec!(500)), Decimal::ZERO)
+            .unwrap();
     }
 }
 
