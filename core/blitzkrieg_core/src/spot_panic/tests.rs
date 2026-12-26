@@ -1017,15 +1017,15 @@ fn smart_route_ev_quality_suppresses_wide_spread_short_reversal_and_weak_momentu
     let t1 = t0 + 60_000;
     g.on_spot("BTC", dec!(60030), t1);
 
-    // Tight book (2c spread), non-reversing 5s, >= 2bps 60s -> ADMITTED (including 0.80..0.93).
+    // Tight book (2c spread), non-reversing 5s, >= 2bps 60s -> ADMITTED (0.80..=0.85).
     assert!(
         g.blocks_smart_route_ev_quality(
             "BTC",
             "late_drift_5m_maker",
             true,
-            dec!(0.89),
-            Some(dec!(0.88)),
-            Some(dec!(0.90)),
+            dec!(0.84),
+            Some(dec!(0.83)),
+            Some(dec!(0.85)),
             90,
             t1,
         )
@@ -1045,9 +1045,36 @@ fn smart_route_ev_quality_suppresses_wide_spread_short_reversal_and_weak_momentu
         .is_none()
     );
 
-    // Asymmetric tail (> 0.93 with > 45s left) rejected whether via direct price
-    // or live ask (prevents falling back to passive Maker when ask > 0.93), but
-    // admitted inside <= 45s TWAP lock-in!
+    // Asymmetric tail (> 0.85 with > 45s left) rejected whether via direct price
+    // or live ask (prevents falling back to passive Maker when ask > 0.85), but
+    // admitted inside <= 90s TWAP lock-in!
+    let err_chop_tail = g
+        .blocks_smart_route_ev_quality(
+            "BTC",
+            "btc_vol_breakout_5m_taker",
+            true,
+            dec!(0.86),
+            Some(dec!(0.85)),
+            Some(dec!(0.86)),
+            120,
+            t1,
+        )
+        .expect("0.86 with 120s left must be rejected to prevent chop-market expensive-leg bleed");
+    assert!(err_chop_tail.contains("smart_route_asymmetric_tail"));
+    assert!(
+        g.blocks_smart_route_ev_quality(
+            "BTC",
+            "btc_vol_breakout_5m_taker",
+            true,
+            dec!(0.86),
+            Some(dec!(0.85)),
+            Some(dec!(0.86)),
+            40,
+            t1,
+        )
+        .is_none(),
+        "0.86 inside <= 90s terminal lock-in window remains admitted"
+    );
     let err_tail = g
         .blocks_smart_route_ev_quality(
             "BTC",
@@ -1056,10 +1083,10 @@ fn smart_route_ev_quality_suppresses_wide_spread_short_reversal_and_weak_momentu
             dec!(0.95),
             Some(dec!(0.94)),
             Some(dec!(0.96)),
-            90,
+            120,
             t1,
         )
-        .expect("0.95 with 90s left must be rejected");
+        .expect("0.95 with 120s left must be rejected");
     assert!(err_tail.contains("smart_route_asymmetric_tail"));
     let err_ask_tail = g
         .blocks_smart_route_ev_quality(
@@ -1069,10 +1096,10 @@ fn smart_route_ev_quality_suppresses_wide_spread_short_reversal_and_weak_momentu
             dec!(0.92),
             Some(dec!(0.92)),
             Some(dec!(0.94)),
-            90,
+            120,
             t1,
         )
-        .expect("live ask 0.94 with 90s left must not fall back to passive Maker");
+        .expect("live ask 0.94 with 120s left must not fall back to passive Maker");
     assert!(err_ask_tail.contains("smart_route_asymmetric_tail"));
     assert!(
         g.blocks_smart_route_ev_quality(
@@ -1111,9 +1138,9 @@ fn smart_route_ev_quality_suppresses_wide_spread_short_reversal_and_weak_momentu
             "BTC",
             "late_drift_5m_maker",
             true,
-            dec!(0.89),
-            Some(dec!(0.88)),
-            Some(dec!(0.90)),
+            dec!(0.84),
+            Some(dec!(0.83)),
+            Some(dec!(0.85)),
             90,
             t2,
         )
@@ -1124,9 +1151,9 @@ fn smart_route_ev_quality_suppresses_wide_spread_short_reversal_and_weak_momentu
             "BTC",
             "btc_vol_breakout_5m_taker",
             true,
-            dec!(0.88),
-            Some(dec!(0.87)),
-            Some(dec!(0.89)),
+            dec!(0.84),
+            Some(dec!(0.83)),
+            Some(dec!(0.85)),
             90,
             t2,
         )
@@ -1143,9 +1170,9 @@ fn smart_route_ev_quality_suppresses_wide_spread_short_reversal_and_weak_momentu
             "ETH",
             "trend_pullback_5m_maker",
             true,
-            dec!(0.88),
-            Some(dec!(0.87)),
-            Some(dec!(0.89)),
+            dec!(0.84),
+            Some(dec!(0.83)),
+            Some(dec!(0.85)),
             90,
             t3,
         )
@@ -1249,9 +1276,11 @@ fn market_pattern_recognition_classifies_all_microstructures_and_enforces_dwell(
     assert!(!chop_pool.contains(&"volatile_obi_reversion_5m_maker"));
     assert!(chop_pool.contains(&"obi_pressure_5m_maker"));
     assert!(chop_pool.contains(&"obi_pressure_5m_passive_maker"));
-    assert!(chop_pool.contains(&"elevated_vol_breakout_maker"));
+    assert!(!chop_pool.contains(&"elevated_vol_breakout_maker"));
+    assert!(!chop_pool.contains(&"mined_panic_flight_winner_g1_1"));
+    assert!(chop_pool.contains(&"mid_reversion_5m_taker"));
     assert!(!chop_pool.contains(&"sol_xrp_conviction_drift"));
-    assert!(chop_pool.contains(&"sol_xrp_late_confirm_taker"));
+    assert!(!chop_pool.contains(&"sol_xrp_late_confirm_taker"));
     assert!(!chop_pool.contains(&"elevated_range_expand_maker"));
     assert!(!chop_pool.contains(&"vol_squeeze_5m_maker"));
 
@@ -1280,7 +1309,9 @@ fn market_pattern_recognition_classifies_all_microstructures_and_enforces_dwell(
     assert!(div_pool.contains(&"elevated_vol_breakout_maker"));
     assert!(!div_pool.contains(&"sol_xrp_conviction_drift"));
     assert!(div_pool.contains(&"sol_xrp_late_confirm_taker"));
-    assert!(div_pool.contains(&"btc_vol_breakout_5m_taker"));
+    assert!(!div_pool.contains(&"btc_vol_breakout_5m_taker"));
+    assert!(!div_pool.contains(&"early_impulse_5m_taker"));
+    assert!(!div_pool.contains(&"mid_reversion_5m_taker"));
     assert!(!div_pool.contains(&"vol_squeeze_5m_maker"));
 
     // 4. VolSqueeze: 180s range >= 15 bps followed by tight 45s coil <= 2 bps
@@ -1336,8 +1367,7 @@ fn market_pattern_recognition_classifies_all_microstructures_and_enforces_dwell(
         vec![
             "obi_pressure_5m_maker",
             "obi_pressure_5m_passive_maker",
-            "mined_panic_flight_winner_g1_1",
-            "sol_xrp_late_confirm_taker",
+            "mid_reversion_5m_taker",
             "thin_book_spread_5m_maker",
         ]
     );
@@ -1711,6 +1741,7 @@ fn causal_high_vol_routing_gate_routes_only_volatile_native_makers_at_30bps() {
             "mined_panic_flight_winner_g1_1",
             "sol_xrp_late_confirm_taker",
             "btc_vol_breakout_5m_taker",
+            "mid_reversion_5m_taker",
             "thin_book_spread_5m_maker",
         ]
     );

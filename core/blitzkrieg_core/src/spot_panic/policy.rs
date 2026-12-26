@@ -65,6 +65,7 @@ pub const PATTERN_POLICY: &[PatternPolicySpec] = &[
             "sol_xrp_late_confirm_taker",
             "btc_vol_breakout_5m_taker",
             "early_impulse_5m_taker",
+            "mid_reversion_5m_taker",
             "thin_book_spread_5m_maker",
         ],
         blocked_strategies: &[],
@@ -99,9 +100,7 @@ pub const PATTERN_POLICY: &[PatternPolicySpec] = &[
             "obi_pressure_5m_maker",
             "obi_pressure_5m_passive_maker",
             "ask_exhaustion_5m_maker",
-            "elevated_vol_breakout_maker",
-            "mined_panic_flight_winner_g1_1",
-            "sol_xrp_late_confirm_taker",
+            "mid_reversion_5m_taker",
             "thin_book_spread_5m_maker",
         ],
         blocked_strategies: &[],
@@ -119,13 +118,11 @@ pub const PATTERN_POLICY: &[PatternPolicySpec] = &[
             "elevated_vol_breakout_maker",
             "mined_panic_flight_winner_g1_1",
             "sol_xrp_late_confirm_taker",
-            "btc_vol_breakout_5m_taker",
-            "early_impulse_5m_taker",
             "thin_book_spread_5m_maker",
             "spot_pm_lead_lag",
         ],
         blocked_strategies: &[],
-        size_weight_scale: dec!(0.80),
+        size_weight_scale: dec!(0.65),
         allow_unlisted_mined: false,
         dormant_when_unmatched: true,
     },
@@ -134,8 +131,7 @@ pub const PATTERN_POLICY: &[PatternPolicySpec] = &[
         allowed_strategies: &[
             "obi_pressure_5m_maker",
             "obi_pressure_5m_passive_maker",
-            "mined_panic_flight_winner_g1_1",
-            "sol_xrp_late_confirm_taker",
+            "mid_reversion_5m_taker",
             "thin_book_spread_5m_maker",
         ],
         blocked_strategies: &[],
@@ -155,6 +151,7 @@ pub const HIGH_VOL_ALLOWED_STRATEGIES: &[&str] = &[
     "mined_panic_flight_winner_g1_1",
     "sol_xrp_late_confirm_taker",
     "btc_vol_breakout_5m_taker",
+    "mid_reversion_5m_taker",
     "thin_book_spread_5m_maker",
 ];
 
@@ -181,11 +178,15 @@ pub fn pattern_size_weight(pattern: MarketPattern, high_vol_gated: bool) -> Deci
 /// - `late_spot_drift`: `0.65x` (routed `PF 1.209`, highest total net `+$1534.36`)
 /// - `spot_pm_lead_lag`: `0.60x` (raw Maker edge `+5.51%`, but routed `PF 1.098`,
 ///   `2/6` positive blocks, and 5/6 blocks net negative under Taker drag)
+/// - `mid_reversion_5m_taker`: `0.35x` (contrarian mid-band mean-reversion uses
+///   neutral `1.0x` Kelly scale; `0.35x` keeps per-order notional aligned with
+///   breakout peers and prevents false Heavy-Tier stop tightening on routine wiggles)
 pub fn orthogonal_strategy_weight(strategy: &str) -> Decimal {
     match strategy {
         "spot_pm_lead_lag" => dec!(0.60),
         "late_spot_drift" => dec!(0.65),
         "sol_xrp_conviction_drift" => dec!(0.50),
+        "mid_reversion_5m_taker" => dec!(0.35),
         _ => Decimal::ONE,
     }
 }
@@ -391,6 +392,10 @@ mod tests {
         assert_eq!(orthogonal_strategy_weight("spot_pm_lead_lag"), dec!(0.60));
         assert_eq!(orthogonal_strategy_weight("late_spot_drift"), dec!(0.65));
         assert_eq!(
+            orthogonal_strategy_weight("mid_reversion_5m_taker"),
+            dec!(0.35)
+        );
+        assert_eq!(
             orthogonal_strategy_weight("obi_pressure_5m_maker"),
             Decimal::ONE
         );
@@ -506,9 +511,9 @@ mod tests {
                     "BNB",
                     thin,
                     true,
-                    dec!(0.85),
+                    dec!(0.80),
+                    Some(dec!(0.79)),
                     Some(dec!(0.84)),
-                    Some(dec!(0.89)),
                     80,
                     10_000,
                 )
@@ -521,9 +526,9 @@ mod tests {
                     "BNB",
                     "elevated_vol_breakout_maker",
                     true,
-                    dec!(0.85),
+                    dec!(0.80),
+                    Some(dec!(0.79)),
                     Some(dec!(0.84)),
-                    Some(dec!(0.89)),
                     80,
                     10_000,
                 )
