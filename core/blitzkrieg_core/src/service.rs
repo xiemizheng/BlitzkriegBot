@@ -420,6 +420,13 @@ pub struct Core {
     pub(crate) spot_panic_guard: crate::spot_panic::SpotPanicGuard,
     /// Last timestamp (ms) at which periodic Smart Routing EV rebalance ran.
     pub(crate) last_auto_route_rebalance_ms: i64,
+    /// Short-lived cache for `preview_auto_route` (10s TTL + state-key invalidation)
+    /// so frequent WebUI status polls do not repeatedly scan SQLite trades under the core lock.
+    pub(crate) auto_route_preview_cache: Option<(
+        i64,
+        strategies::AutoRoutePreviewCacheKey,
+        strategies::AutoRoutePreview,
+    )>,
     /// Last timestamp (ms) at which the hourly 48h strategy graveyard sweep ran.
     pub(crate) last_graveyard_sweep_ms: i64,
     /// Last UTC day index (`now_ms.div_euclid(86_400_000)`) for which the daily
@@ -501,6 +508,10 @@ pub struct Core {
     applied_log: Option<AppliedFillLog>,
     /// In-kernel accounting audit state (issue #189).
     audit: AuditRuntime,
+    /// Always-on structured execution audit logger (`tracing` + optional JSONL).
+    pub(crate) unified_audit: crate::unified_kernel::audit_log::ExecutionAuditLogger,
+    /// Permanent exit decision & execution audit trail (`tracing` + optional JSONL).
+    pub(crate) exit_audit: crate::unified_kernel::exit_audit::ExitAuditLogger,
     /// Settlement + redemption book (issue #175): which positions a market
     /// resolution has settled (durable, so a second round cannot re-book them),
     /// and the claims whose collateral is still on-chain. In dry mode the core
@@ -951,6 +962,55 @@ pub(super) fn confirm_error_text(
 // an in-memory applied set (this process) and an append-only journal whose
 
 impl Core {
+    /// Access the structured unified-execution audit logger.
+    pub fn unified_audit_logger(&self) -> &crate::unified_kernel::audit_log::ExecutionAuditLogger {
+        &self.unified_audit
+    }
+
+    /// Access the permanent exit decision & execution audit logger.
+    pub fn exit_audit_logger(&self) -> &crate::unified_kernel::exit_audit::ExitAuditLogger {
+        &self.exit_audit
+    }
+
+    /// Physical execution transport label for unified execution audit records.
+    pub(crate) fn unified_audit_stage(
+        &self,
+    ) -> crate::unified_kernel::audit_log::ExecutionTransport {
+        if self.policies.execution.is_external_venue() {
+            crate::unified_kernel::audit_log::ExecutionTransport::LiveVenue
+        } else {
+            crate::unified_kernel::audit_log::ExecutionTransport::DrySimulator
+        }
+    }
+
+    /// Map legacy `FillPolicy` to unified order type for audit logging.
+    pub(crate) fn unified_order_type(
+        mode: FillPolicy,
+    ) -> blitzkrieg_market_api::unified_execution::rules::UnifiedOrderType {
+        use blitzkrieg_market_api::unified_execution::rules::UnifiedOrderType;
+        match mode {
+            FillPolicy::Taker => UnifiedOrderType::FillAndKill,
+            FillPolicy::Maker => UnifiedOrderType::LimitPostOnly,
+            FillPolicy::MakerThenTaker => UnifiedOrderType::LimitGtc,
+        }
+    }
+
+    /// Map OME `OrderStatus` to unified order state for audit logging.
+    pub(crate) fn unified_order_state(
+        status: OrderStatus,
+    ) -> blitzkrieg_market_api::unified_execution::state_machine::UnifiedOrderState {
+        use blitzkrieg_market_api::unified_execution::state_machine::UnifiedOrderState;
+        match status {
+            OrderStatus::Pending => UnifiedOrderState::Submitted,
+            OrderStatus::Live => UnifiedOrderState::Acknowledged,
+            OrderStatus::PartiallyFilled => UnifiedOrderState::PartiallyFilled,
+            OrderStatus::Filled => UnifiedOrderState::Filled,
+            OrderStatus::Cancelled => UnifiedOrderState::Cancelled,
+            OrderStatus::Rejected | OrderStatus::Failed => UnifiedOrderState::Rejected,
+            OrderStatus::ForceClosed => UnifiedOrderState::Expired,
+        }
+    }
+
     /// Current rolling realized Taker slippage penalty for `strategy`.
     pub fn expected_taker_slippage(&self, strategy: &str) -> Decimal {
         self.realized_slippage.expected_taker_slippage(strategy)

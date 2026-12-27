@@ -159,7 +159,7 @@ impl Core {
 
     /// Like [`Self::marketable_walk`], but when the crossing depth within
     /// `limit` cannot cover the full `size`, shrinks to the available depth
-    /// (floored to the 0.01 share grid) provided at least `min_size` shares
+    /// (floored to whole integer shares) provided at least `min_size` shares
     /// are fillable. Returns `(vwap, worst_price, executable_size)`.
     pub(crate) fn marketable_walk_up_to(
         &self,
@@ -184,7 +184,7 @@ impl Core {
             return None;
         }
         let avail = book.marketable_depth(side, limit).min(size);
-        let shrunk = avail.trunc();
+        let shrunk = blitzkrieg_market_api::unified_execution::floor_binary_shares(avail);
         if shrunk < min_size || shrunk <= Decimal::ZERO {
             return None;
         }
@@ -319,9 +319,41 @@ impl Core {
                 );
                 self.emit_error_at(err.clone(), now_ms);
                 self.emit_order(id);
+                let venue = self.execution_venue_of(order.account_id.as_str(), &order.token_id);
+                self.unified_audit.record(
+                    now_ms,
+                    &venue,
+                    order.account_id.as_str(),
+                    self.unified_audit_stage(),
+                    crate::unified_kernel::audit_log::ExecutionAuditEvent::IntentRejected {
+                        client_order_id: id.to_string(),
+                        instrument_id: order.token_id.clone(),
+                        side: order.side,
+                        price: order.price,
+                        requested_qty: order.size,
+                        reason: err.message.clone(),
+                    },
+                );
                 Err(err)
             }
             crate::service::policies::ExecutionBackendKind::LocalSimulator => {
+                let venue = self.execution_venue_of(order.account_id.as_str(), &order.token_id);
+                self.unified_audit.record(
+                    now_ms,
+                    &venue,
+                    order.account_id.as_str(),
+                    self.unified_audit_stage(),
+                    crate::unified_kernel::audit_log::ExecutionAuditEvent::IntentSubmitted {
+                        client_order_id: id.to_string(),
+                        instrument_id: order.token_id.clone(),
+                        side: order.side,
+                        order_type: Self::unified_order_type(order.mode),
+                        price: order.price,
+                        requested_qty: order.size,
+                        normalized_qty: order.size,
+                        rule_version: "local_simulator".to_string(),
+                    },
+                );
                 // #351: an in-flight taker has NOT reached the venue yet — it
                 // stays Pending (the same shape a LIVE order has until the
                 // venue acks) and turns terminal only at its report time.
@@ -361,17 +393,95 @@ impl Core {
                             // impact of our own size beyond it (identity by
                             // default → unchanged economics).
                             let book = self.books.get(&order.token_id).cloned().unwrap_or_default();
-                            match book.walk_marketable(order.side, order.price, order.size) {
-                                Some((vwap, _)) => {
+                            let close_sell =
+                                order.side == Side::Sell && is_close_intent(&order.internal_key);
+                            let fill_slice = match book.walk_marketable(
+                                order.side,
+                                order.price,
+                                order.size,
+                            ) {
+                                Some((vwap, _)) => Some((order.size, vwap, false)),
+                                // Live Polymarket sends Taker SELLs as FAK (partial-fill capable).
+                                // Mirror exact FAK semantics in LocalSimulator for closing SELLs
+                                // so Dry and Live behave identically on thin bid books instead of
+                                // rejecting an entire stop-loss when partial depth is fillable.
+                                None if close_sell => {
+                                    let partial_qty = blitzkrieg_market_api::unified_execution::floor_binary_shares(
+                                            book.marketable_depth(order.side, order.price)
+                                                .min(order.size),
+                                        );
+                                    if partial_qty >= blitzkrieg_market_api::unified_execution::BINARY_CONTRACT_SHARE_STEP {
+                                            book.walk_marketable(
+                                                order.side,
+                                                order.price,
+                                                partial_qty,
+                                            )
+                                            .map(|(vwap, _)| (partial_qty, vwap, true))
+                                        } else {
+                                            None
+                                        }
+                                }
+                                None => None,
+                            };
+                            match fill_slice {
+                                Some((exec_qty, vwap, is_partial_fak)) => {
                                     let fill_price =
                                         self.config.fill_model.apply_slippage(order.side, vwap);
-                                    // A FOK is all-or-nothing by construction, so it
-                                    // is one execution of the whole size — the trade
-                                    // id stays the one this path has always used.
                                     let trade_id = format!("{id}:{now_ms}");
                                     self.authoritative_fill(
-                                        id, &trade_id, order.size, fill_price, false, now_ms,
-                                    )?
+                                        id, &trade_id, exec_qty, fill_price, false, now_ms,
+                                    )?;
+                                    if is_partial_fak {
+                                        self.ome.mark_terminal_with_evidence(
+                                            id,
+                                            OrderStatus::Cancelled,
+                                            crate::model::TerminalEvidenceSource::SimulatedReject,
+                                            now_ms,
+                                        )?;
+                                        if let Some(engine) = self.engine.as_mut() {
+                                            engine.release_pending_token_for_strategy(
+                                                order.account_id.as_str(),
+                                                &order.strategy,
+                                                &order.token_id,
+                                            );
+                                        }
+                                        let (_, exec_depth) =
+                                            book.crossing_depth(order.side, order.price);
+                                        let venue = self.execution_venue_of(
+                                            order.account_id.as_str(),
+                                            &order.token_id,
+                                        );
+                                        self.exit_audit.record(crate::unified_kernel::exit_audit::ExitAuditRecord {
+                                            exit_intent_id: order.internal_key.clone(),
+                                            position_id: order.token_id.clone(),
+                                            account_id: order.account_id.as_str().to_string(),
+                                            venue_id: venue,
+                                            instrument_id: order.token_id.clone(),
+                                            event_kind: crate::unified_kernel::exit_audit::ExitAuditEventKind::PartialFill,
+                                            event_ts_ms: now_ms,
+                                            trigger_reason: order.internal_key.clone(),
+                                            trigger_timestamp: order.submitted_at_ms,
+                                            observed_price: book.best_bid().unwrap_or(order.price),
+                                            requested_quantity: order.size,
+                                            executable_depth: exec_depth,
+                                            submitted_quantity: order.size,
+                                            filled_quantity: exec_qty,
+                                            remaining_quantity: (order.size - exec_qty).max(Decimal::ZERO),
+                                            average_fill_price: Some(fill_price),
+                                            rejection_reason: None,
+                                            escalation_count: 0,
+                                            execution_latency: Some(now_ms.saturating_sub(order.submitted_at_ms)),
+                                            realized_slippage: Some(
+                                                (book.best_bid().unwrap_or(order.price) - fill_price)
+                                                    .round_dp(6),
+                                            ),
+                                            terminal_status: crate::unified_kernel::exit_audit::ExitTerminalStatus::Partial,
+                                            client_order_id: Some(id.to_string()),
+                                            venue_order_id: None,
+                                            trade_id: Some(trade_id),
+                                        });
+                                        self.emit_order(id);
+                                    }
                                 }
                                 None => {
                                     // #184: stamp the terminal fact first, then
@@ -431,6 +541,56 @@ impl Core {
                                     );
                                     self.emit_error_at(err.clone(), now_ms);
                                     self.emit_order(id);
+                                    let venue = self.execution_venue_of(
+                                        order.account_id.as_str(),
+                                        &order.token_id,
+                                    );
+                                    self.unified_audit.record(
+                                        now_ms,
+                                        &venue,
+                                        order.account_id.as_str(),
+                                        self.unified_audit_stage(),
+                                        crate::unified_kernel::audit_log::ExecutionAuditEvent::IntentRejected {
+                                            client_order_id: id.to_string(),
+                                            instrument_id: order.token_id.clone(),
+                                            side: order.side,
+                                            price: order.price,
+                                            requested_qty: order.size,
+                                            reason: err.message.clone(),
+                                        },
+                                    );
+                                    if order.side == Side::Sell
+                                        && is_close_intent(&order.internal_key)
+                                    {
+                                        let (_, exec_depth) =
+                                            book.crossing_depth(order.side, order.price);
+                                        self.exit_audit.record(crate::unified_kernel::exit_audit::ExitAuditRecord {
+                                            exit_intent_id: order.internal_key.clone(),
+                                            position_id: order.token_id.clone(),
+                                            account_id: order.account_id.as_str().to_string(),
+                                            venue_id: venue,
+                                            instrument_id: order.token_id.clone(),
+                                            event_kind: crate::unified_kernel::exit_audit::ExitAuditEventKind::OrderRejected,
+                                            event_ts_ms: now_ms,
+                                            trigger_reason: order.internal_key.clone(),
+                                            trigger_timestamp: order.submitted_at_ms,
+                                            observed_price: book.best_bid().unwrap_or(order.price),
+                                            requested_quantity: order.size,
+                                            executable_depth: exec_depth,
+                                            submitted_quantity: order.size,
+                                            filled_quantity: order.filled_size,
+                                            remaining_quantity: (order.size - order.filled_size).max(Decimal::ZERO),
+                                            average_fill_price: None,
+                                            rejection_reason: Some(err.message.clone()),
+                                            escalation_count: 0,
+                                            execution_latency: Some(now_ms.saturating_sub(order.submitted_at_ms)),
+                                            realized_slippage: None,
+                                            terminal_status: crate::unified_kernel::exit_audit::ExitTerminalStatus::Failed,
+                                            client_order_id: Some(id.to_string()),
+                                            venue_order_id: None,
+                                            trade_id: None,
+                                        });
+                                    }
                                     rejection = Some(err);
                                 }
                             }
@@ -454,6 +614,23 @@ impl Core {
                 Ok(rejection)
             }
             crate::service::policies::ExecutionBackendKind::ExternalVenue => {
+                let venue = self.execution_venue_of(order.account_id.as_str(), &order.token_id);
+                self.unified_audit.record(
+                    now_ms,
+                    &venue,
+                    order.account_id.as_str(),
+                    self.unified_audit_stage(),
+                    crate::unified_kernel::audit_log::ExecutionAuditEvent::IntentSubmitted {
+                        client_order_id: id.to_string(),
+                        instrument_id: order.token_id.clone(),
+                        side: order.side,
+                        order_type: Self::unified_order_type(order.mode),
+                        price: order.price,
+                        requested_qty: order.size,
+                        normalized_qty: order.size,
+                        rule_version: "external_venue".to_string(),
+                    },
+                );
                 // Pending until the venue adapter confirms; the async layer calls
                 // mark_live / feeds user-WS fills. Implemented with the CLOB adapter.
                 Ok(None)
@@ -688,6 +865,37 @@ impl Core {
                     reason = %err.message,
                     "inflight taker killed at execute_at (book no longer crosses)"
                 );
+                if order.side == Side::Sell && is_close_intent(&order.internal_key) {
+                    let book = self.books.get(&order.token_id).cloned().unwrap_or_default();
+                    let (_, exec_depth) = book.crossing_depth(order.side, order.price);
+                    let venue = self.execution_venue_of(order.account_id.as_str(), &order.token_id);
+                    self.exit_audit.record(crate::unified_kernel::exit_audit::ExitAuditRecord {
+                        exit_intent_id: order.internal_key.clone(),
+                        position_id: order.token_id.clone(),
+                        account_id: order.account_id.as_str().to_string(),
+                        venue_id: venue,
+                        instrument_id: order.token_id.clone(),
+                        event_kind: crate::unified_kernel::exit_audit::ExitAuditEventKind::OrderRejected,
+                        event_ts_ms: leg.report_at_ms,
+                        trigger_reason: order.internal_key.clone(),
+                        trigger_timestamp: order.submitted_at_ms,
+                        observed_price: book.best_bid().unwrap_or(order.price),
+                        requested_quantity: order.size,
+                        executable_depth: exec_depth,
+                        submitted_quantity: order.size,
+                        filled_quantity: order.filled_size,
+                        remaining_quantity: (order.size - order.filled_size).max(Decimal::ZERO),
+                        average_fill_price: None,
+                        rejection_reason: Some(err.message.clone()),
+                        escalation_count: 0,
+                        execution_latency: Some(leg.report_at_ms.saturating_sub(order.submitted_at_ms)),
+                        realized_slippage: None,
+                        terminal_status: crate::unified_kernel::exit_audit::ExitTerminalStatus::Failed,
+                        client_order_id: Some(order.order_id.clone()),
+                        venue_order_id: None,
+                        trade_id: None,
+                    });
+                }
                 self.emit_error_at(err, leg.report_at_ms);
                 self.emit_order(&order.order_id);
             }

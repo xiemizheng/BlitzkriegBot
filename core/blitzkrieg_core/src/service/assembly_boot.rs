@@ -973,6 +973,16 @@ impl Core {
             &boot_recent_verified_trades,
         );
 
+        let unified_audit = config
+            .unified_audit_log_path
+            .as_deref()
+            .map(crate::unified_kernel::audit_log::ExecutionAuditLogger::with_jsonl_path)
+            .unwrap_or_else(crate::unified_kernel::audit_log::ExecutionAuditLogger::tracing_only);
+        let exit_audit = config
+            .exit_audit_log_path
+            .as_deref()
+            .map(crate::unified_kernel::exit_audit::ExitAuditLogger::with_jsonl_path)
+            .unwrap_or_else(crate::unified_kernel::exit_audit::ExitAuditLogger::tracing_only);
         let policies = KernelPolicies::from_config(&config);
         let mut core = Self {
             policies,
@@ -1101,6 +1111,8 @@ impl Core {
                 audit_log_path: audit_log,
                 ..Default::default()
             },
+            unified_audit,
+            exit_audit,
             settlement,
             receivable_warned_age_ms: 0,
             archive_recording_last: true,
@@ -1163,6 +1175,7 @@ impl Core {
             maintenance_guard,
             spot_panic_guard,
             last_auto_route_rebalance_ms: 0,
+            auto_route_preview_cache: None,
             last_graveyard_sweep_ms: 0,
             last_daily_report_utc_day: 0,
             last_daily_report: None,

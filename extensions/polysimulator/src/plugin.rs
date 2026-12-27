@@ -94,6 +94,77 @@ impl MarketPlugin for PolySimulatorPlugin {
     fn executor(&self) -> Option<&dyn OrderExecutor> {
         Some(&POLYSIM_EXECUTOR)
     }
+    fn instrument_rules(
+        &self,
+        instrument_id: &str,
+        now_ms: i64,
+    ) -> Option<blitzkrieg_bk_contract::unified_execution::InstrumentTradingRules> {
+        use blitzkrieg_bk_contract::unified_execution::{
+            FeeScheduleRule, FillReportRules, InstrumentTradingRules, OrderSubmissionRules,
+            RuleVersionId, UnifiedOrderType,
+        };
+        use rust_decimal::Decimal;
+        if instrument_id.trim().is_empty() {
+            return None;
+        }
+        let rules = InstrumentTradingRules {
+            venue_id: self.name().to_string(),
+            instrument_id: instrument_id.to_string(),
+            rule_version: RuleVersionId::new("polysimulator:clob:v1"),
+            effective_from_ms: 0,
+            effective_until_ms: None,
+            submission: OrderSubmissionRules {
+                min_order_size: Decimal::ONE,
+                max_order_size: None,
+                quantity_step: Decimal::ONE,
+                price_tick: Decimal::new(1, 2),
+                min_notional: Some(Decimal::ONE),
+                supported_order_types: vec![
+                    UnifiedOrderType::LimitGtc,
+                    UnifiedOrderType::LimitPostOnly,
+                    UnifiedOrderType::FillAndKill,
+                ],
+                reduce_only_allows_below_min_size: false,
+                full_close_allows_dust_sweep: false,
+            },
+            fill_report: FillReportRules {
+                min_fill_size: None,
+                fill_quantity_step: None,
+            },
+            fee_rules: FeeScheduleRule {
+                maker_fee_bps: Decimal::ZERO,
+                taker_fee_bps: Decimal::from(175),
+                fee_curve_id: Some("binary_variance_curve".to_string()),
+            },
+        };
+        rules.is_active_at(now_ms).then_some(rules)
+    }
+    fn venue_capabilities(
+        &self,
+        _account_id: &str,
+    ) -> blitzkrieg_bk_contract::unified_execution::VenueCapabilities {
+        use blitzkrieg_bk_contract::unified_execution::{
+            CapabilitySource, CapabilitySupport, VenueCapabilities,
+        };
+        let mut caps = VenueCapabilities::from_legacy(
+            self.name(),
+            "polysimulator:caps:v1",
+            CapabilitySupport {
+                native_venue: false,
+                local_simulated: false,
+                on_chain_operation: false,
+                account_authorized: false,
+            },
+            false,
+            false,
+            true,
+            false,
+            true,
+            false,
+        );
+        caps.source = CapabilitySource::SimulatedProfile;
+        caps
+    }
     fn net_check(&self) -> BoxFuture<'_, NetCheckReport> {
         Box::pin(crate::net_check::probe())
     }
