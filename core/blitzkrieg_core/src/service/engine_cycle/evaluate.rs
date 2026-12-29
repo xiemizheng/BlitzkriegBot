@@ -149,6 +149,9 @@ impl Core {
         // the first leg's fill sees the token open.
         self.release_pair_completion_counterparts();
         self.stats.evaluations += 1;
+        let _eval_timer = self
+            .fastpath
+            .start_owned(crate::fastpath::PipelineStage::EvalCycle);
         // Replay fast path: a quiet tick skips the Lua call entirely. Between
         // engine inputs (book/top/spot/rollover — the dirty wake) the only
         // strategy inputs that move are the round clock's integer-second
@@ -3942,11 +3945,12 @@ mod startup_warmup_tests {
             true,
             now_ms
         ));
-        // Even with default kelly_scale = 1.0, <=0.70 must stay at 0.45x floored to whole shares (floor(212 * 0.45) = 95);
-        // at size_pct = 10%, the 20% complete-set cap (204 shares on $1020) preserves 95.
-        assert_eq!(coinflip.size, dec!(95));
+        // Even with default kelly_scale = 1.0, coin-flip <= 0.60 stays at 0.45x
+        // stacked with elevated_vol_breakout_maker's 0.50x orthogonal weight
+        // (floor(212 * 0.45 * 0.50) = 47); the 20% complete-set cap preserves 47.
+        assert_eq!(coinflip.size, dec!(47));
         core.clamp_hedge_pair_share_cap(&mut coinflip, "elevated_vol_breakout_maker");
-        assert_eq!(coinflip.size, dec!(95));
+        assert_eq!(coinflip.size, dec!(47));
 
         let mut high_conf = OrderRequest {
             strategy: "elevated_vol_breakout_maker".into(),
