@@ -241,18 +241,40 @@ impl PositionManager {
     /// The interval branch reuses the legacy tail VERBATIM through
     /// `finish_exit_tick` (the push/report section below it); only the state
     /// update differs (`update_exit_state_interval_2x`).
-    /// Rolling median notional (`cost_usd`) across the last 30 closed positions
-    /// plus currently open positions, used by [`crate::exit_policy::HeavyPositionStopMode`]
-    /// to classify heavy vs. light positions in a scale-invariant way.
+    /// Rolling median notional (`cost_usd`) across the last 30 non-merge closed
+    /// positions plus currently open primary positions, used by
+    /// [`crate::exit_policy::HeavyPositionStopMode`] to classify heavy vs. light
+    /// positions in a scale-invariant way.
+    ///
+    /// Partial `ExitReason::Merge` micro-legs (often `$0.03–$0.90` opposite-leg
+    /// profit-hedge fills) and temporary smaller opposite-leg open hedges are
+    /// excluded so they cannot poison the rolling median downward and force
+    /// false `35%` heavy-position stop-loss caps onto ordinary trades.
     pub fn recent_median_notional_usd(&self) -> Option<Decimal> {
         let mut samples: Vec<Decimal> = Vec::with_capacity(32);
-        for c in self.closed.iter().rev().take(30) {
-            if c.cost_usd > Decimal::ZERO {
-                samples.push(c.cost_usd);
-            }
+        for c in self
+            .closed
+            .iter()
+            .rev()
+            .filter(|c| c.exit_reason != ExitReason::Merge && c.cost_usd > Decimal::ZERO)
+            .take(30)
+        {
+            samples.push(c.cost_usd);
         }
         for o in &self.open {
-            if o.cost_usd > Decimal::ZERO {
+            if o.cost_usd <= Decimal::ZERO {
+                continue;
+            }
+            // Skip temporary smaller opposite-leg hedge positions waiting for merge.
+            let is_smaller_hedge_leg = !o.condition_id.is_empty()
+                && self.open.iter().any(|other| {
+                    other.id != o.id
+                        && other.account_id == o.account_id
+                        && other.condition_id == o.condition_id
+                        && other.direction != o.direction
+                        && other.cost_usd > o.cost_usd
+                });
+            if !is_smaller_hedge_leg {
                 samples.push(o.cost_usd);
             }
         }
@@ -372,6 +394,43 @@ impl PositionManager {
         };
         let mut out = Vec::new();
         let mut withheld: Vec<SuppressedStopEvent> = Vec::new();
+        // Pre-scan correlated losing siblings per `(account, round_slot, direction)`
+        // to detect collective drawdown across multiple open positions before
+        // it compounds into a synchronized account blowup.
+        let mut collective_losing_siblings: std::collections::HashMap<
+            (AccountId, i64, SignalDirection),
+            usize,
+        > = std::collections::HashMap::new();
+        if crate::exit_policy::tiered_scale_exec_enabled() && self.open.len() >= 2 {
+            for pos in &self.open {
+                if pos.shares <= Decimal::ZERO
+                    || pos.entry_price <= Decimal::ZERO
+                    || pos.round_slot <= 0
+                    || is_hedge_strategy(&pos.strategy)
+                    || pos.strategy.starts_with("pair_")
+                {
+                    continue;
+                }
+                let live_px = books(&pos.token_id)
+                    .map(|b| {
+                        if b.best_bid > Decimal::ZERO {
+                            b.best_bid
+                        } else {
+                            b.mid_price
+                        }
+                    })
+                    .filter(|p| *p > Decimal::ZERO)
+                    .unwrap_or_else(|| pos.mark_or_zero());
+                if live_px > Decimal::ZERO
+                    && pnl_pct(live_px, pos.entry_price)
+                        <= crate::exit_policy::COLLECTIVE_DRAWDOWN_LOSS_PCT
+                {
+                    *collective_losing_siblings
+                        .entry((pos.account_id.clone(), pos.round_slot, pos.direction))
+                        .or_insert(0) += 1;
+                }
+            }
+        }
         for pos in self.open.iter_mut() {
             // Per-account exit discipline: a row in `account_exit_policy` (or
             // its `BK_EXIT_*_<ACCOUNT>` env fallback) replaces the global
@@ -403,10 +462,27 @@ impl PositionManager {
             {
                 tightened_cap = Some(tightened_cap.map_or(cap, |prev| prev.min(cap)));
             }
-            if let Some(&acct_eq) = self.account_equities.get(&pos.account_id)
-                && let Some(cap) =
-                    heavy_mode.equity_anchor_stop_cap_pct(pos.cost_usd, pos.shares, acct_eq)
+            let acct_eq = self
+                .account_equities
+                .get(&pos.account_id)
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            if let Some(cap) =
+                heavy_mode.equity_anchor_stop_cap_pct(pos.cost_usd, pos.shares, acct_eq)
             {
+                tightened_cap = Some(tightened_cap.map_or(cap, |prev| prev.min(cap)));
+            }
+            let collective_drawdown = cfg.partial_stop_enabled
+                && pos.round_slot > 0
+                && !is_hedge_strategy(&pos.strategy)
+                && !pos.strategy.starts_with("pair_")
+                && collective_losing_siblings
+                    .get(&(pos.account_id.clone(), pos.round_slot, pos.direction))
+                    .copied()
+                    .unwrap_or(0)
+                    >= crate::exit_policy::COLLECTIVE_DRAWDOWN_MIN_SIBLINGS;
+            if collective_drawdown {
+                let cap = crate::exit_policy::COLLECTIVE_DRAWDOWN_STOP_CAP_PCT;
                 tightened_cap = Some(tightened_cap.map_or(cap, |prev| prev.min(cap)));
             }
             if let Some(cap) = sym_mode.stop_cap_pct(pos.entry_price) {
@@ -723,41 +799,36 @@ impl PositionManager {
                     withheld.push(held_exit(Some(d.reason)));
                 }
             } else if priceable
-                && pos_cfg.partial_stop_enabled
-                && crate::exit_policy::partial_stop_allowed_for_entry(
-                    pos.entry_price,
-                    &pos.strategy,
-                )
                 && hold_sec >= pos_cfg.exit_grace_sec
                 && !(pos_cfg.force_exit_sec <= 0 && time_left_sec <= 0)
             {
-                let stop_pct = if pos_cfg.simple_exit_enabled {
-                    let mut s = effective_stop_pct(pos_cfg.stop_loss_pct, time_left_sec, pos_cfg);
-                    if s > Decimal::ZERO
-                        && let Some(hi_cap) =
-                            crate::exit_policy::high_price_entry_stop_cap(pos.entry_price)
-                    {
-                        s = s.min(hi_cap);
-                    }
-                    if let Some(whipsaw_cap) = crate::exit_policy::WhipsawExitMode::active()
-                        .stop_cap_pct(pos.state.whipsaw_rebounds)
-                    {
-                        s = if s > Decimal::ZERO {
-                            s.min(whipsaw_cap)
-                        } else {
-                            whipsaw_cap
-                        };
-                    }
-                    s
+                let scale_enabled = crate::exit_policy::tiered_scale_exec_enabled()
+                    && !is_hedge_strategy(&pos.strategy)
+                    && !pos.strategy.starts_with("pair_")
+                    && pos.strategy != "cross_venue_arb";
+                let pos_flows = pos.flows();
+                let peak_cost_usd = pos_flows.entry_cost_usd.max(pos.cost_usd);
+                let peak_shares = pos_flows.opened_shares.max(pos.shares);
+                let base_scale_tier = if scale_enabled {
+                    crate::exit_policy::PositionScaleTier::classify(
+                        peak_cost_usd,
+                        peak_shares,
+                        acct_eq,
+                    )
                 } else {
-                    let base_stop = if pos_cfg.tight_stop_enabled {
-                        pos_cfg.tight_stop_pct.min(pos_cfg.stop_loss_pct)
-                    } else {
-                        pos_cfg.stop_loss_pct
-                    };
-                    effective_stop_pct(base_stop, time_left_sec, pos_cfg)
+                    crate::exit_policy::PositionScaleTier::Small
                 };
-                if stop_pct > Decimal::ZERO
+                let eff_scale_tier = if scale_enabled && collective_drawdown {
+                    base_scale_tier.promote_for_collective_stress(pos.shares)
+                } else {
+                    base_scale_tier
+                };
+
+                // 1. Check ratcheted stop floor raised by prior scale-TP tranches.
+                let mut tiered_emitted = false;
+                if scale_enabled
+                    && let Some(&floor_px) = self.tiered_stop_floor.get(&pos.id)
+                    && floor_px > Decimal::ZERO
                     && !crate::exit_policy::conditional_stop_blocked(
                         pos_cfg,
                         time_left_sec,
@@ -766,45 +837,209 @@ impl PositionManager {
                     )
                 {
                     let judge_px = stop_reference.map(|r| r.price).unwrap_or(exit_price);
-                    let pnl = pnl_pct(judge_px, pos.entry_price);
-                    let (target_tier, close_ratio) = if pnl
-                        <= -(stop_pct * crate::exit_policy::PARTIAL_STOP_TIER2_TRIGGER_FRAC)
-                    {
-                        (2u8, crate::exit_policy::PARTIAL_STOP_TIER2_CLOSE_RATIO)
-                    } else if pnl
-                        <= -(stop_pct * crate::exit_policy::PARTIAL_STOP_TIER1_TRIGGER_FRAC)
-                    {
-                        (1u8, crate::exit_policy::PARTIAL_STOP_TIER1_CLOSE_RATIO)
-                    } else {
-                        (0u8, Decimal::ZERO)
-                    };
-                    let done_tier = self
-                        .partial_stop_tier_done
-                        .get(&pos.id)
-                        .copied()
-                        .unwrap_or(0);
-                    if target_tier > done_tier {
-                        let tranche = floor_to_grid(pos.shares * close_ratio);
-                        if tranche >= share_grid() && (pos.shares - tranche) >= share_grid() {
-                            self.partial_stop_tier_done
-                                .insert(pos.id.clone(), target_tier);
+                    if judge_px <= floor_px {
+                        let reason = if floor_px >= pos.entry_price {
+                            ExitReason::BreakevenLock
+                        } else {
+                            ExitReason::StopLoss
+                        };
+                        tracing::info!(
+                            position = %pos.id,
+                            token = %pos.token_id,
+                            tier = eff_scale_tier.as_str(),
+                            stop_floor = %floor_px,
+                            judge_px = %judge_px,
+                            reason = ?reason,
+                            "tiered scale stop floor breached: closing remaining shares"
+                        );
+                        out.push(ExitRequest {
+                            position_id: pos.id.clone(),
+                            reason,
+                            exit_price,
+                            use_maker: false,
+                            close_shares: None,
+                        });
+                        tiered_emitted = true;
+                    }
+                }
+
+                // 2. Position-size-scaled multi-tier smart Take-Profit (0%-fee
+                //    Maker partial profit lock + monotonic stop-floor ratchet).
+                //    Small positions stay atomic (0 partial TP tiers).
+                if !tiered_emitted
+                    && scale_enabled
+                    && time_left_sec > crate::exit_policy::HOLDER_BREAKEVEN_MIN_TIME_LEFT_SEC
+                    && eff_scale_tier != crate::exit_policy::PositionScaleTier::Small
+                {
+                    let done_tp = self.tiered_tp_done.get(&pos.id).copied().unwrap_or(0);
+                    if let Some(step) = crate::exit_policy::next_scale_tp_step(
+                        eff_scale_tier,
+                        done_tp,
+                        pos.entry_price,
+                        exit_price,
+                    ) {
+                        let min_tranche = rust_decimal_macros::dec!(5).max(share_grid());
+                        if let Some(tranche) = crate::exit_policy::compute_integer_tranche(
+                            pos.shares,
+                            step.close_ratio,
+                            min_tranche,
+                        ) {
+                            self.tiered_tp_done.insert(pos.id.clone(), step.tier);
+                            if let Some(offset_pct) = step.stop_floor_offset_pct {
+                                let new_floor = crate::exit_policy::stop_floor_price(
+                                    pos.entry_price,
+                                    offset_pct,
+                                );
+                                let floor_entry = self
+                                    .tiered_stop_floor
+                                    .entry(pos.id.clone())
+                                    .or_insert(Decimal::ZERO);
+                                if new_floor > *floor_entry {
+                                    *floor_entry = new_floor;
+                                }
+                            }
                             tracing::info!(
                                 position = %pos.id,
                                 token = %pos.token_id,
-                                tier = target_tier,
-                                pnl_pct = %pnl,
-                                stop_pct = %stop_pct,
+                                scale_tier = eff_scale_tier.as_str(),
+                                tp_tier = step.tier,
+                                entry_price = %pos.entry_price,
+                                bid = %exit_price,
                                 close_shares = %tranche,
                                 remaining_shares = %(pos.shares - tranche),
-                                "multi-tier smart partial stop-loss triggered"
+                                stop_floor = ?self.tiered_stop_floor.get(&pos.id),
+                                "position-size-scaled partial take-profit triggered"
                             );
                             out.push(ExitRequest {
                                 position_id: pos.id.clone(),
-                                reason: ExitReason::StopLoss,
+                                reason: ExitReason::TakeProfit,
                                 exit_price,
-                                use_maker: false,
+                                use_maker: true,
                                 close_shares: Some(tranche),
                             });
+                            tiered_emitted = true;
+                        }
+                    }
+                }
+
+                // 3. Position-size-scaled multi-tier smart Stop-Loss (Medium =
+                //    2 tiers, Heavy = 3 tiers, SuperHeavy = 4 tiers, with
+                //    collective-drawdown acceleration). Small positions keep
+                //    existing mid-band partial-stop behavior only when enabled.
+                let use_scaled_sl =
+                    scale_enabled && eff_scale_tier != crate::exit_policy::PositionScaleTier::Small;
+                let use_legacy_partial_sl = !use_scaled_sl
+                    && pos_cfg.partial_stop_enabled
+                    && crate::exit_policy::partial_stop_allowed_for_entry(
+                        pos.entry_price,
+                        &pos.strategy,
+                    );
+                if !tiered_emitted
+                    && pos_cfg.partial_stop_enabled
+                    && (use_scaled_sl || use_legacy_partial_sl)
+                {
+                    let stop_pct = if pos_cfg.simple_exit_enabled {
+                        let mut s =
+                            effective_stop_pct(pos_cfg.stop_loss_pct, time_left_sec, pos_cfg);
+                        if s > Decimal::ZERO
+                            && let Some(hi_cap) =
+                                crate::exit_policy::high_price_entry_stop_cap(pos.entry_price)
+                        {
+                            s = s.min(hi_cap);
+                        }
+                        if let Some(whipsaw_cap) = crate::exit_policy::WhipsawExitMode::active()
+                            .stop_cap_pct(pos.state.whipsaw_rebounds)
+                        {
+                            s = if s > Decimal::ZERO {
+                                s.min(whipsaw_cap)
+                            } else {
+                                whipsaw_cap
+                            };
+                        }
+                        s
+                    } else {
+                        let base_stop = if pos_cfg.tight_stop_enabled {
+                            pos_cfg.tight_stop_pct.min(pos_cfg.stop_loss_pct)
+                        } else {
+                            pos_cfg.stop_loss_pct
+                        };
+                        effective_stop_pct(base_stop, time_left_sec, pos_cfg)
+                    };
+                    if stop_pct > Decimal::ZERO
+                        && !crate::exit_policy::conditional_stop_blocked(
+                            pos_cfg,
+                            time_left_sec,
+                            book.as_ref()
+                                .map(|b| b as &dyn crate::exit_policy::BookScalarView),
+                        )
+                    {
+                        let judge_px = stop_reference.map(|r| r.price).unwrap_or(exit_price);
+                        let pnl = pnl_pct(judge_px, pos.entry_price);
+                        let done_tier = self
+                            .partial_stop_tier_done
+                            .get(&pos.id)
+                            .copied()
+                            .unwrap_or(0);
+                        let (target_tier, close_ratio) = if use_scaled_sl {
+                            let mut hit = (0u8, Decimal::ZERO);
+                            for step in eff_scale_tier.sl_schedule(collective_drawdown).iter().rev()
+                            {
+                                if pnl <= -(stop_pct * step.trigger_stop_frac) {
+                                    hit = (step.tier, step.close_ratio);
+                                    break;
+                                }
+                            }
+                            hit
+                        } else if pnl
+                            <= -(stop_pct * crate::exit_policy::PARTIAL_STOP_TIER2_TRIGGER_FRAC)
+                        {
+                            (2u8, crate::exit_policy::PARTIAL_STOP_TIER2_CLOSE_RATIO)
+                        } else if pnl
+                            <= -(stop_pct * crate::exit_policy::PARTIAL_STOP_TIER1_TRIGGER_FRAC)
+                        {
+                            (1u8, crate::exit_policy::PARTIAL_STOP_TIER1_CLOSE_RATIO)
+                        } else {
+                            (0u8, Decimal::ZERO)
+                        };
+                        if target_tier > done_tier {
+                            let min_tranche = if use_scaled_sl {
+                                rust_decimal_macros::dec!(5).max(share_grid())
+                            } else {
+                                share_grid()
+                            };
+                            let tranche_opt = if use_scaled_sl {
+                                crate::exit_policy::compute_integer_tranche(
+                                    pos.shares,
+                                    close_ratio,
+                                    min_tranche,
+                                )
+                            } else {
+                                let t = floor_to_grid(pos.shares * close_ratio);
+                                (t >= share_grid() && (pos.shares - t) >= share_grid()).then_some(t)
+                            };
+                            if let Some(tranche) = tranche_opt {
+                                self.partial_stop_tier_done
+                                    .insert(pos.id.clone(), target_tier);
+                                tracing::info!(
+                                    position = %pos.id,
+                                    token = %pos.token_id,
+                                    scale_tier = eff_scale_tier.as_str(),
+                                    collective_drawdown,
+                                    tier = target_tier,
+                                    pnl_pct = %pnl,
+                                    stop_pct = %stop_pct,
+                                    close_shares = %tranche,
+                                    remaining_shares = %(pos.shares - tranche),
+                                    "multi-tier smart partial stop-loss triggered"
+                                );
+                                out.push(ExitRequest {
+                                    position_id: pos.id.clone(),
+                                    reason: ExitReason::StopLoss,
+                                    exit_price,
+                                    use_maker: false,
+                                    close_shares: Some(tranche),
+                                });
+                            }
                         }
                     }
                 }
@@ -1347,5 +1582,75 @@ mod heavy_position_stop_tests {
         assert_eq!(r_mid.len(), 1);
         assert_eq!(r_mid[0].close_shares, Some(dec!(6)));
         assert!(pm_mid.has_partial_stop_fired(&pos_mid.id));
+    }
+
+    #[test]
+    fn recent_median_notional_ignores_partial_merge_micro_legs_and_open_hedges() {
+        let mut pm = PositionManager::new(PositionConfig::default());
+        // Seed 6 normal closed trades (~$20-$30 each).
+        for i in 0..6 {
+            let p = open_holder(&mut pm, "BTC", dec!(0.80), dec!(30), i * 1000);
+            pm.close(
+                &p.id,
+                dec!(1.00),
+                ExitReason::Settlement,
+                true,
+                i * 1000 + 500,
+                "test",
+            )
+            .unwrap();
+        }
+        // Append 24 partial-merge micro-legs ($0.03-$0.50) — previously this
+        // dragged the 30-sample rolling median down to ~$0.25 and forced false
+        // 35% heavy-position stop caps onto ordinary $24 trades.
+        for i in 0..24 {
+            let p = open_holder(&mut pm, "BTC", dec!(0.05), dec!(5), 100_000 + i * 1000);
+            pm.close(
+                &p.id,
+                dec!(0.50),
+                ExitReason::Merge,
+                true,
+                100_000 + i * 1000 + 100,
+                "test",
+            )
+            .unwrap();
+        }
+        // Also open a primary $24 leg paired with a tiny $0.40 opposite-leg open hedge.
+        let mut p_up = super::tests::params("BTC", SignalDirection::Up, dec!(0.80));
+        p_up.strategy = "holder".into();
+        p_up.token_id = "tok_up".into();
+        p_up.condition_id = "cond_pair".into();
+        let primary = pm.open(p_up, 200_000);
+        pm.apply_entry_fill(
+            &primary.id,
+            dec!(30),
+            dec!(0.80),
+            Decimal::ZERO,
+            OrderRole::Taker,
+        )
+        .unwrap();
+
+        let mut p_dn = super::tests::params("BTC", SignalDirection::Down, dec!(0.08));
+        p_dn.strategy = "holder".into();
+        p_dn.token_id = "tok_dn".into();
+        p_dn.condition_id = "cond_pair".into();
+        let small_hedge = pm.open(p_dn, 200_100);
+        pm.apply_entry_fill(
+            &small_hedge.id,
+            dec!(5),
+            dec!(0.08),
+            Decimal::ZERO,
+            OrderRole::Maker,
+        )
+        .unwrap();
+
+        let med = pm
+            .recent_median_notional_usd()
+            .expect("median available from 6 non-merge closed + 1 primary open");
+        assert_eq!(
+            med,
+            dec!(24.00),
+            "partial Merge micro-legs and smaller open opposite-leg hedges must not poison median notional"
+        );
     }
 }

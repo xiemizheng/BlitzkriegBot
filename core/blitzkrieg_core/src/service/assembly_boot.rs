@@ -945,6 +945,7 @@ impl Core {
                                 }
                                 acc.fees_usd += rec.fees_usd;
                                 acc.net_pnl_usd += rec.net_pnl_usd;
+                                acc.record_round_pnl(&rec.condition_id, &rec.id, rec.net_pnl_usd);
                                 let hist = boot_recent_verified_trades
                                     .entry(rec.strategy.clone())
                                     .or_default();
@@ -1009,6 +1010,7 @@ impl Core {
             intent_audit,
             positions,
             books: HashMap::new(),
+            token_regimes: HashMap::new(),
             exit_reason_ledger: ExitReasonLedger {
                 exit_reasons: HashMap::new(),
                 exit_reason_order: VecDeque::new(),
@@ -1021,6 +1023,7 @@ impl Core {
             thesis_wick_warn_count: 0,
             hedge_exit_maker_cooldown_ms: std::collections::HashMap::new(),
             hedge_stop_maker_started: std::collections::HashMap::new(),
+            pending_entry_batches: std::collections::VecDeque::new(),
             entry_reject_logged: std::collections::HashSet::new(),
             engine: None,
             strategy_declarations: HashMap::new(),
@@ -1204,6 +1207,7 @@ impl Core {
             account_peak_equity: HashMap::new(),
             live_toxicity_trackers: HashMap::new(),
             book_snapshot_seq: HashMap::new(),
+            book_source_watermark: HashMap::new(),
             maker_last_fill_book_seq: HashMap::new(),
             maker_arrival_checked: HashSet::new(),
         };

@@ -10,20 +10,20 @@ impl Core {
         asks: Vec<(Decimal, Decimal)>,
         now_ms: i64,
     ) {
-        self.books.insert(
-            token_id.to_string(),
-            Book {
-                bids,
-                asks,
-                received_ms: now_ms,
-                ..Default::default()
-            },
-        );
-        let seq = self
-            .book_snapshot_seq
-            .entry(token_id.to_string())
-            .or_insert(0);
-        *seq = seq.saturating_add(1);
+        let best_bid = bids
+            .iter()
+            .map(|(p, _)| *p)
+            .reduce(Decimal::max)
+            .filter(|p| *p > Decimal::ZERO);
+        let best_ask = asks
+            .iter()
+            .map(|(p, _)| *p)
+            .reduce(Decimal::min)
+            .filter(|p| *p > Decimal::ZERO);
+        if let (Some(b), Some(a)) = (best_bid, best_ask) {
+            self.observe_token_regime(token_id, (b + a) / Decimal::TWO, now_ms);
+        }
+        self.mirror_full_book(token_id, &bids, &asks, now_ms);
         let ids: Vec<String> = self
             .ome
             .live_orders()

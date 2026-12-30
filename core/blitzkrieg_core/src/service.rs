@@ -187,6 +187,9 @@ pub struct Core {
     intent_audit: crate::arbitration::AuditSink,
     pub(crate) positions: PositionManager,
     books: HashMap<TokenId, Book>,
+    /// Causal online per-token mid-price regime trackers (`(last_seen_ms, FastTokenRegime)`),
+    /// O(1) amortized and fed identically across Live, Dry, and Backtest book updates.
+    pub(crate) token_regimes: HashMap<TokenId, (i64, crate::smart_sizing::FastTokenRegime)>,
     /// Traffic-economy first: one high-freq feed per (venue, family),
     /// refcounted across accounts. Placeholders are one row per
     /// (venue, family, asset) for venues that have a configured account.
@@ -220,6 +223,10 @@ pub struct Core {
     /// instead of being re-quoted.
     hedge_stop_maker_started:
         std::collections::HashMap<String, risk_admission::HedgeStopMakerStart>,
+    /// Bounded queue of follow-up integer-share entry batches for large orders
+    /// split by depth-aware scale-in planning (drained on virtual `tick`).
+    pending_entry_batches:
+        std::collections::VecDeque<risk_admission::batched_exec::PendingEntryBatch>,
     /// Entry-rejection tuples already logged (same 2026-11-08 find, entry
     /// side): while a gate holds (loss breaker, capacity, …) the strategy
     /// re-emits candidates every tick and the identical INFO line ran at
@@ -475,6 +482,10 @@ pub struct Core {
     /// Monotonic per-token book update sequence counter distinguishing distinct
     /// snapshots (even within the same millisecond) from unchanged books on ticks.
     pub(crate) book_snapshot_seq: HashMap<TokenId, u64>,
+    /// Per-token high-water `(source_ts_ms, source_priority)` from upstream venue
+    /// timestamps so stale cross-channel snapshots (e.g. in-flight REST arriving
+    /// after newer WS updates) cannot roll back quotes or trigger bogus fills.
+    pub(crate) book_source_watermark: HashMap<TokenId, (i64, u8)>,
     /// Per-order last-filled book sequence number preventing dry/backtest makers
     /// from double-filling unchanged book depth across repeated ticks.
     pub(crate) maker_last_fill_book_seq: HashMap<OrderId, u64>,
