@@ -3,9 +3,9 @@
   "version": "0.1.0",
   "api": "1.0",
   "entry": "strategy.lua",
-  "sha256": "b93aaed18f700d2b50cbdb2a88405525e97ad20c399fb6241bc4145a9e5f56e9",
+  "sha256": "a37cd97e83a5e12b50b18ce3c7de5fdd3bddc134fc5f4f5da6ee969ea176d1df",
   "author": "BlitzkriegBot",
-  "description": "TrendClean Micro-Pullback 5m Maker: 0%-fee passive Maker buying >= 2c temporary orderbook dips during clean directional spot trends (tl 45-200s, px 0.58-0.84, sop >= 12*scale bps, r30 >= 4 bps, BTC aligned) with -2.5 bps strike-anchored thesis-death exit.",
+  "description": "TrendClean Micro-Pullback 5m Maker: 0%-fee passive Maker buying >= 2c temporary orderbook dips during clean directional spot trends (tl 30-235s, px 0.72-0.86, sop >= 10*scale bps, r30 >= 2 bps, BTC aligned >= 3.5 bps) with -2.5 bps strike-anchored thesis-death exit.",
   "holds_to_settlement": true,
   "entry_maker": true,
   "gate_exemptions": {
@@ -16,23 +16,23 @@
   "tunables": {
     "assets": {
       "type": "string",
-      "default": "BTC,ETH,SOL,XRP"
+      "default": "BTC,SOL,XRP,DOGE"
     },
     "min_tl": {
       "type": "int",
-      "default": "40",
+      "default": "30",
       "min": "20",
       "max": "150"
     },
     "max_tl": {
       "type": "int",
-      "default": "215",
+      "default": "235",
       "min": "80",
       "max": "260"
     },
     "min_sop": {
       "type": "decimal",
-      "default": "11.5",
+      "default": "10.0",
       "min": "4.0",
       "max": "40.0"
     },
@@ -44,13 +44,13 @@
     },
     "btc_align_bps": {
       "type": "decimal",
-      "default": "5.5",
+      "default": "3.5",
       "min": "0.0",
       "max": "25.0"
     },
     "min_r30": {
       "type": "decimal",
-      "default": "4.0",
+      "default": "2.0",
       "min": "0.0",
       "max": "25.0"
     },
@@ -74,25 +74,25 @@
     },
     "px_min": {
       "type": "decimal",
-      "default": "0.70",
+      "default": "0.72",
       "min": "0.40",
       "max": "0.80"
     },
     "px_max": {
       "type": "decimal",
-      "default": "0.84",
+      "default": "0.86",
       "min": "0.65",
       "max": "0.92"
     },
     "max_spread": {
       "type": "decimal",
-      "default": "0.04",
+      "default": "0.05",
       "min": "0.01",
       "max": "0.10"
     },
     "min_ask_depth": {
       "type": "decimal",
-      "default": "25.0",
+      "default": "15.0",
       "min": "5.0",
       "max": "1000.0"
     },
@@ -110,7 +110,7 @@
     },
     "retry_cooldown_ms": {
       "type": "int",
-      "default": "6000",
+      "default": "4500",
       "min": "1000",
       "max": "30000"
     },
