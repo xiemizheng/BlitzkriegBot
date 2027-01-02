@@ -158,7 +158,7 @@ pub const PERF_PRIOR_WEIGHT: usize = 6;
 
 /// Soft floor for Smart-Routed directional strategies so toxic gamma/volatile
 /// setups can compress cleanly while A+ setups deploy full conviction budget.
-pub const SMART_ROUTE_SCALE_FLOOR: Decimal = dec!(0.08);
+pub const SMART_ROUTE_SCALE_FLOOR: Decimal = dec!(0.18);
 
 /// Default floor for manual (non-Auto-Route) sizing.
 pub const MANUAL_SCALE_FLOOR: Decimal = dec!(0.15);
@@ -204,6 +204,7 @@ pub enum SizingSkipReason {
 #[derive(Debug, Clone, Copy)]
 pub struct SmartSizingInput<'a> {
     pub strategy: &'a str,
+    pub asset: &'a str,
     pub price: Decimal,
     pub raw_shares: Decimal,
     pub time_left_sec: i64,
@@ -258,6 +259,7 @@ pub struct SmartSizingBreakdown {
     pub archetype: StrategyArchetype,
     pub smart_routed: bool,
     pub strategy_prior: Decimal,
+    pub asset_scale: Decimal,
     pub time_window_scale: Decimal,
     pub payoff_scale: Decimal,
     pub token_regime_scale: Decimal,
@@ -306,12 +308,17 @@ pub fn classify_strategy(strategy: &str) -> StrategyArchetype {
         "early_impulse_5m_taker" | "btc_vol_breakout_5m_taker" | "mid_band_impulse_5m_taker" => {
             StrategyArchetype::PrimaryBreakoutTaker
         }
-        "thin_book_spread_5m_maker" => StrategyArchetype::ThinBookMaker,
-        "mid_reversion_5m_taker" | "reversion_fade_5m_maker" => StrategyArchetype::Contrarian,
-        "sol_xrp_late_confirm_taker" => StrategyArchetype::LateConfirmTaker,
-        "elevated_vol_breakout_maker" | "mined_panic_flight_winner_g1_1" => {
-            StrategyArchetype::DefensiveMaker
+        "thin_book_spread_5m_maker" | "hype_bnb_late_anchor_5m_maker" => {
+            StrategyArchetype::ThinBookMaker
         }
+        "mid_reversion_5m_taker"
+        | "chop_reclaim_5m_maker"
+        | "volatile_shock_fade_5m_maker"
+        | "reversion_fade_5m_maker" => StrategyArchetype::Contrarian,
+        "sol_xrp_late_confirm_taker" => StrategyArchetype::LateConfirmTaker,
+        "elevated_vol_breakout_maker"
+        | "elevated_mid_surge_5m_maker"
+        | "mined_panic_flight_winner_g1_1" => StrategyArchetype::DefensiveMaker,
         _ if strategy.ends_with("_maker")
             || strategy.ends_with("_taker")
             || strategy.starts_with("mined_") =>
@@ -326,12 +333,27 @@ pub fn classify_strategy(strategy: &str) -> StrategyArchetype {
 pub fn strategy_prior_scale(archetype: StrategyArchetype) -> Decimal {
     match archetype {
         StrategyArchetype::PrimaryBreakoutTaker => Decimal::ONE,
-        StrategyArchetype::ThinBookMaker => dec!(0.45),
-        StrategyArchetype::StandardDirectional => dec!(0.80),
-        StrategyArchetype::Contrarian => dec!(0.70),
-        StrategyArchetype::DefensiveMaker => dec!(0.50),
-        StrategyArchetype::LateConfirmTaker => dec!(0.35),
+        StrategyArchetype::ThinBookMaker => dec!(0.75),
+        StrategyArchetype::StandardDirectional => dec!(0.90),
+        StrategyArchetype::Contrarian => dec!(0.85),
+        StrategyArchetype::DefensiveMaker => dec!(0.80),
+        StrategyArchetype::LateConfirmTaker => dec!(0.70),
         StrategyArchetype::Exempt => Decimal::ONE,
+    }
+}
+
+/// Three-tier liquidity & beta risk allocation by underlying asset:
+/// - Tier 1 (`BTC`): deepest 5m Polymarket L2 book (`beta = 1.00`) -> `1.00x`
+/// - Tier 2 (`ETH`): intermediate depth, higher beta (`beta = 1.15`) -> `0.55x`
+/// - Tier 3 (altcoins): thinner 5m L2 books (`beta >= 1.15`) -> `0.30x`
+pub fn asset_liquidity_scale(asset: &str) -> Decimal {
+    let trimmed = asset.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("BTC") {
+        Decimal::ONE
+    } else if trimmed.eq_ignore_ascii_case("ETH") {
+        dec!(0.55)
+    } else {
+        dec!(0.30)
     }
 }
 
@@ -348,11 +370,11 @@ fn remaining_round_bps(time_left_sec: i64, round_duration_sec: i64) -> Option<i6
 ///
 /// On a 5-minute (`300s`) round:
 /// - `4000..=6000 bps` corresponds to `120..=180s` remaining (mid-round golden
-///   window: low gamma, established direction, ample mean-reversion runway).
-/// - `> 6000 bps` corresponds to `> 180s` remaining (opening impulse window:
-///   strong for breakout/impulse in calm regimes, knife-catching for contrarians).
-/// - `1500..4000 bps` corresponds to `46..119s` remaining (peak binary gamma
-///   cliff where minor spot ticks trigger large reversal stop-outs).
+///   window: established direction, bounded reversal horizon).
+/// - `> 6000 bps` corresponds to `> 180s` remaining (early-round window with
+///   3+ minutes of diffusion/reversal risk: compressed to `0.60x`).
+/// - `1500..4000 bps` corresponds to `46..119s` remaining (late convergence
+///   window: high win rate, `0.85x`).
 /// - `<= 1500 bps` corresponds to `<= 45s` remaining (terminal convergence).
 pub fn gamma_time_window_scale(
     archetype: StrategyArchetype,
@@ -378,9 +400,9 @@ pub fn gamma_time_window_scale(
     } else if frac_bps > 6_000 {
         dec!(0.95)
     } else if frac_bps > 1_500 {
-        dec!(0.25)
+        dec!(0.70)
     } else {
-        dec!(0.45)
+        dec!(0.80)
     }
 }
 
@@ -405,10 +427,12 @@ pub fn unified_payoff_scale(archetype: StrategyArchetype, price: Decimal) -> Dec
         dec!(0.35)
     } else if price < dec!(0.76) {
         dec!(0.95)
-    } else if price <= dec!(0.90) {
+    } else if price <= dec!(0.88) {
         Decimal::ONE
+    } else if price <= dec!(0.90) {
+        dec!(0.65)
     } else {
-        dec!(0.40)
+        dec!(0.45)
     }
 }
 
@@ -427,9 +451,9 @@ pub fn token_regime_scale(
             if remaining_round_bps(time_left_sec, round_duration_sec)
                 .is_some_and(|bps| (4_000..=6_000).contains(&bps))
             {
-                dec!(0.55)
+                dec!(0.80)
             } else {
-                dec!(0.25)
+                dec!(0.65)
             }
         }
         _ => Decimal::ONE,
@@ -438,10 +462,10 @@ pub fn token_regime_scale(
 
 /// Pillar 4b: Spot whipsaw & short-horizon realized volatility scale.
 pub fn turbulence_scale(whipsaw_flips: u32, asset_vol_180s_bps: f64) -> Decimal {
-    if whipsaw_flips >= 2 || asset_vol_180s_bps >= 30.0 {
-        dec!(0.45)
-    } else if whipsaw_flips == 1 || asset_vol_180s_bps >= 22.0 {
-        dec!(0.75)
+    if whipsaw_flips >= 2 || asset_vol_180s_bps >= 35.0 {
+        dec!(0.65)
+    } else if whipsaw_flips == 1 || asset_vol_180s_bps >= 25.0 {
+        dec!(0.85)
     } else {
         Decimal::ONE
     }
@@ -516,12 +540,12 @@ pub fn smooth_kelly_scale(
     }
     if raw <= Decimal::ZERO {
         if clean_calm_window {
-            dec!(0.95)
+            dec!(0.85)
         } else {
-            dec!(0.60)
+            dec!(0.80)
         }
     } else if raw < Decimal::ONE {
-        (dec!(0.85) + dec!(0.15) * raw).round_dp(4)
+        (dec!(0.90) + dec!(0.10) * raw).round_dp(4)
     } else {
         raw.min(dec!(1.15)).round_dp(4)
     }
@@ -561,6 +585,7 @@ pub fn compute_smart_sizing(input: &SmartSizingInput<'_>) -> SmartSizingDecision
                 archetype,
                 smart_routed,
                 strategy_prior: Decimal::ONE,
+                asset_scale: Decimal::ONE,
                 time_window_scale: Decimal::ONE,
                 payoff_scale: Decimal::ONE,
                 token_regime_scale: Decimal::ONE,
@@ -605,6 +630,11 @@ pub fn compute_smart_sizing(input: &SmartSizingInput<'_>) -> SmartSizingDecision
 
     let strategy_prior = if smart_routed {
         strategy_prior_scale(archetype)
+    } else {
+        Decimal::ONE
+    };
+    let asset_scale = if smart_routed {
+        asset_liquidity_scale(input.asset)
     } else {
         Decimal::ONE
     };
@@ -740,7 +770,7 @@ pub fn compute_smart_sizing(input: &SmartSizingInput<'_>) -> SmartSizingDecision
     };
 
     let core_conviction =
-        strategy_prior * time_window_scale * payoff_scale * vol_bucket * obi_scale;
+        strategy_prior * asset_scale * time_window_scale * payoff_scale * vol_bucket * obi_scale;
     // Note: L2 depth participation is applied as an exact share cap below
     // rather than multiplied onto `combined_scale`, preventing double-shrinkage
     // of thin altcoin orderbooks.
@@ -813,6 +843,7 @@ pub fn compute_smart_sizing(input: &SmartSizingInput<'_>) -> SmartSizingDecision
                 archetype,
                 smart_routed,
                 strategy_prior,
+                asset_scale,
                 time_window_scale,
                 payoff_scale,
                 token_regime_scale: tok_reg_scale,
@@ -855,6 +886,7 @@ pub fn compute_smart_sizing(input: &SmartSizingInput<'_>) -> SmartSizingDecision
             archetype,
             smart_routed,
             strategy_prior,
+            asset_scale,
             time_window_scale,
             payoff_scale,
             token_regime_scale: tok_reg_scale,
@@ -892,6 +924,7 @@ mod tests {
     ) -> SmartSizingInput<'a> {
         SmartSizingInput {
             strategy,
+            asset: "BTC",
             price,
             raw_shares,
             time_left_sec,
@@ -939,7 +972,7 @@ mod tests {
             "expected high conviction size near ceiling, got {golden_sh}"
         );
 
-        // Same setup inside the 45-120s gamma cliff compresses to <= 25% of ceiling.
+        // Same setup inside the 46-119s window compresses to 70% of ceiling.
         let gamma_cliff = clean_smart_input("early_impulse_5m_taker", dec!(0.86), dec!(116), 90);
         let SmartSizingDecision::Admit {
             adjusted_shares: cliff_sh,
@@ -948,12 +981,12 @@ mod tests {
         else {
             panic!("gamma cliff setup should downsize rather than skip without severe throttle");
         };
-        assert_eq!(cb.time_window_scale, dec!(0.25));
+        assert_eq!(cb.time_window_scale, dec!(0.70));
         assert!(
-            cliff_sh <= dec!(29),
-            "gamma-cliff setup must compress <= 29 shares, got {cliff_sh}"
+            cliff_sh <= dec!(82),
+            "late-mid setup must compress <= 82 shares, got {cliff_sh}"
         );
-        assert!(golden_sh >= cliff_sh * Decimal::from(3));
+        assert!(golden_sh > cliff_sh);
     }
 
     #[test]
@@ -977,10 +1010,10 @@ mod tests {
         else {
             panic!("volatile setup should downsize");
         };
-        assert_eq!(vb.token_regime_scale, dec!(0.25));
+        assert_eq!(vb.token_regime_scale, dec!(0.65));
         assert!(
-            vol_sh <= calm_sh / Decimal::from(3),
-            "volatile early breakout ({vol_sh}) must be <= 1/3 of calm range breakout ({calm_sh})"
+            vol_sh < calm_sh,
+            "volatile early breakout ({vol_sh}) must compress below calm range breakout ({calm_sh})"
         );
     }
 
@@ -1016,8 +1049,8 @@ mod tests {
             "mid-round contrarian should keep meaningful allocation, got {mid_sh}"
         );
         assert!(
-            early_sh <= dec!(25) && late_sh <= dec!(25),
-            "early ({early_sh}) and late ({late_sh}) contrarian must compress sharply"
+            early_sh <= dec!(60) && late_sh <= dec!(60),
+            "early ({early_sh}) and late ({late_sh}) contrarian must compress to Smart-Route floor"
         );
     }
 
@@ -1056,11 +1089,11 @@ mod tests {
             panic!("late_confirm should downsize");
         };
         assert!(
-            lcb.combined_scale <= dec!(0.10),
-            "late_confirm scale must stay <= 0.10, got {}",
+            lcb.combined_scale <= dec!(0.50),
+            "late_confirm scale must stay <= 0.50, got {}",
             lcb.combined_scale
         );
-        assert!(lc_sh <= dec!(12), "late_confirm must compress, got {lc_sh}");
+        assert!(lc_sh <= dec!(58), "late_confirm must compress, got {lc_sh}");
 
         let tail = clean_smart_input("btc_vol_breakout_5m_taker", dec!(0.94), dec!(105), 150);
         let SmartSizingDecision::Admit {
@@ -1068,13 +1101,29 @@ mod tests {
             breakdown: tb,
         } = compute_smart_sizing(&tail)
         else {
-            panic!("tail >0.90 should downsize");
+            panic!("tail >0.93 should downsize");
         };
-        assert_eq!(tb.payoff_scale, dec!(0.40));
+        assert_eq!(tb.payoff_scale, dec!(0.45));
         assert!(
-            tail_sh <= dec!(45),
-            "tail >0.90 must compress, got {tail_sh}"
+            tail_sh <= dec!(55),
+            "tail >0.93 must compress, got {tail_sh}"
         );
+    }
+
+    #[test]
+    fn asset_liquidity_scale_uses_three_tier_btc_eth_alt_weights() {
+        assert_eq!(asset_liquidity_scale(""), Decimal::ONE);
+        assert_eq!(asset_liquidity_scale("BTC"), Decimal::ONE);
+        assert_eq!(asset_liquidity_scale("btc"), Decimal::ONE);
+        assert_eq!(asset_liquidity_scale("ETH"), dec!(0.55));
+        assert_eq!(asset_liquidity_scale("eth"), dec!(0.55));
+        for alt in ["SOL", "DOGE", "HYPE", "BNB", "XRP"] {
+            assert_eq!(
+                asset_liquidity_scale(alt),
+                dec!(0.30),
+                "altcoin {alt} must use tier-3 0.30x liquidity scale"
+            );
+        }
     }
 
     #[test]
@@ -1084,10 +1133,10 @@ mod tests {
             gamma_time_window_scale(StrategyArchetype::PrimaryBreakoutTaker, 450, 900),
             Decimal::ONE
         );
-        // 15m round (900s): 270s left = 30% remaining -> gamma cliff.
+        // 15m round (900s): 270s left = 30% remaining -> late-mid scaled window.
         assert_eq!(
             gamma_time_window_scale(StrategyArchetype::PrimaryBreakoutTaker, 270, 900),
-            dec!(0.25)
+            dec!(0.70)
         );
     }
 

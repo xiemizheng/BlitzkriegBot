@@ -332,6 +332,12 @@ mod submit;
 /// A strategy registered with the engine, plus its enablement and provenance.
 pub struct HostedStrategy {
     pub strategy: Box<dyn EngineStrategy>,
+    pub is_scripted: bool,
+    pub needs_on_book: bool,
+    pub needs_full_on_book_snapshot: bool,
+    pub needs_on_spot: bool,
+    pub uses_arb_leg_config: bool,
+    pub may_emit_breaks: bool,
     pub enabled: bool,
     /// "builtin" or "dylib:<path>" / "test".
     pub source: String,
@@ -630,6 +636,7 @@ pub struct Engine {
     /// data path, whatever it carries). Closed bars dispatch `on_kline` and
     /// are drained by the host as `KLINE_UPDATE` events.
     klines: crate::kline::KlineAggregator,
+    klines_enabled: bool,
     /// #427: the latest confirmed cross-venue mapping per event id, keyed by
     /// event id. Pure strategy-layer state — the engine never trades on it,
     /// the read view (`unified_mappings()`) exposes it to the strategy host
@@ -671,6 +678,24 @@ pub struct Engine {
     /// `(last_eval_ms, last_eval_price)` so quiet sub-5bps ticks update the spot
     /// buffer and Quote Fade without triggering 40Hz full Lua evaluations.
     raw_spot_eval_gate: HashMap<String, (i64, Decimal)>,
+    /// Cached per-token `Arc<BookUpdate>` keyed by `(LocalBook::revision, asset)`
+    /// so unchanged books skip `Decimal::to_string()` and heap allocation across
+    /// both ticks and strategies.
+    projected_books: HashMap<
+        String,
+        (
+            u64,
+            String,
+            std::sync::Arc<blitzkrieg_strategy_api::BookUpdate>,
+        ),
+    >,
+    /// Cached `Arc<[MarketInfo]>` keyed by `Scanner::markets_rev`.
+    cached_markets_info: Option<(u64, std::sync::Arc<[blitzkrieg_strategy_api::MarketInfo]>)>,
+    /// Shared latest spot-price mirror updated once per spot tick and borrowed by
+    /// native dual-track strategies via `StrategyCtx::spot_feed()`.
+    spot_feed: crate::strategies::native_5m::common::SpotFeed,
+    /// Deterministic O(1) per-asset K-line & L2 microstructure feature engine.
+    market_features: crate::market_features::MarketFeatureEngine,
 }
 
 /// RFC 568 阶段一：一条过了 scope 门的配对声明（engine → Core 的提交伴生
@@ -823,9 +848,36 @@ impl Engine {
         self.account_round_durations = durations;
     }
 
+    /// Infer a strategy's intrinsic round duration family from an explicit
+    /// duration token in its name (e.g. `*_5m_*` -> 300s, `*_15m_*` -> 900s,
+    /// `*_1h_*` -> 3600s, `*_4h_*` -> 14400s). Generic/unbound strategies
+    /// without a duration token return `None` and keep whole-table dispatch.
+    pub(crate) fn inferred_strategy_round_family_sec(name: &str) -> Option<i64> {
+        for tok in name.split(['_', '-']) {
+            if tok.eq_ignore_ascii_case("5m") {
+                return Some(300);
+            }
+            if tok.eq_ignore_ascii_case("15m") {
+                return Some(900);
+            }
+            if tok.eq_ignore_ascii_case("1h") {
+                return Some(3_600);
+            }
+            if tok.eq_ignore_ascii_case("4h") {
+                return Some(14_400);
+            }
+            if tok.eq_ignore_ascii_case("daily") || tok.eq_ignore_ascii_case("1d") {
+                return Some(86_400);
+            }
+        }
+        None
+    }
+
     /// The family an instance should trade: the account's explicit duration
     /// anchor outranks the optional `STRATEGY_<NAME>_ROUND_DURATION_SEC`
-    /// binding. `None` keeps the historic unbound whole-table dispatch.
+    /// binding, which in turn outranks an intrinsic duration token in the
+    /// strategy name (`*_5m_*`, `*_15m_*`, etc.). `None` keeps the historic
+    /// unbound whole-table dispatch.
     /// Takes the map by field (not `&self`) so evaluate can look it up
     /// while mutably iterating `strategies` — a method on `self` would
     /// collide with that borrow.
@@ -846,6 +898,7 @@ impl Engine {
             .copied()
             .filter(|d| *d > 0)
             .or(s.round_family_sec)
+            .or_else(|| Self::inferred_strategy_round_family_sec(s.strategy.name()))
     }
 
     /// Live cross-venue spread snapshot for `arb.status`: for each configured

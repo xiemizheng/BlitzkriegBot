@@ -222,7 +222,7 @@ pub const HOLDS_STOP_PCT: Decimal = dec!(60);
 /// - Cheap convexity (`< 0.55`): keep full `holder_stop_pct` (`60%`) room.
 pub fn high_price_entry_stop_cap(entry_price: Decimal) -> Option<Decimal> {
     if entry_price >= dec!(0.80) {
-        None
+        Some(dec!(50))
     } else if entry_price >= dec!(0.70) {
         Some(dec!(45))
     } else if entry_price >= dec!(0.50) {
@@ -316,6 +316,40 @@ pub const DEFAULT_HEDGE_STOP_HOLLOW_TAKER_MAX_OPP_VWAP: Decimal = dec!(0.90);
 /// Such a pair can only Merge at a loss, so a tie or a sub-cent edge must
 /// sell the held leg instead of paying a second taker fee on the other side.
 pub const DEFAULT_HEDGE_STOP_LOSS_PAIR_MIN_EDGE: Decimal = dec!(0.02);
+
+/// Opt-in progressive 0%-fee post-only Maker profit-harvesting mode.
+///
+/// Defaults to `Off`: 73.19h L2 replay showed passive SELL tranches reduce
+/// MaxDD by ~20% while trading EV due to adverse selection on 5m binaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MakerHarvestMode {
+    Off,
+    /// Progressive remaining-upside Maker tranches (u=0.40/0.70, final 1/3 runner to settlement).
+    Ladder,
+    /// EV-preserving Maker harvest on FV overpricing (+3c) or profit-peak pullback.
+    FvPullback,
+    /// Pure mathematically positive-EV Maker harvest on FV overpricing (+3c) only.
+    FvOnly,
+    /// 0%-fee post-only ceiling lock only (0.97).
+    CeilingOnly,
+}
+
+impl MakerHarvestMode {
+    pub fn active() -> Self {
+        match std::env::var("BK_EXIT_MAKER_HARVEST_MODE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "ladder" | "m1" => Self::Ladder,
+            "fv_pullback" | "fv-pullback" | "m2" => Self::FvPullback,
+            "fv_only" | "fv-only" | "fv" => Self::FvOnly,
+            "ceiling_only" | "ceiling-only" | "ceil" | "m3" => Self::CeilingOnly,
+            _ => Self::Off,
+        }
+    }
+}
 
 /// Minimum per-share net-proceeds advantage over liquid direct SELL required
 /// before non-emergency profit-lock exits (`TrailingStop`, `BreakevenLock`,
@@ -940,6 +974,22 @@ pub fn spot_confirmed_panic_max_spread(stop_max_spread: Decimal) -> Decimal {
     (stop_max_spread * dec!(3)).max(SPOT_CONFIRMED_PANIC_MAX_SPREAD_FLOOR)
 }
 
+/// Early proactive 3-tier take-profit switch (default ON). Set
+/// `BK_EARLY_PROACTIVE_TP_MODE=off|0|false` to disable.
+pub fn early_proactive_tp_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        !matches!(
+            std::env::var("BK_EARLY_PROACTIVE_TP_MODE")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "off" | "0" | "false"
+        )
+    })
+}
+
 #[cfg(test)]
 mod risk_symmetry_and_equity_anchor_tests {
     use super::*;
@@ -996,8 +1046,8 @@ mod risk_symmetry_and_equity_anchor_tests {
         assert_eq!(high_price_entry_stop_cap(dec!(0.69)), Some(dec!(50)));
         assert_eq!(high_price_entry_stop_cap(dec!(0.70)), Some(dec!(45)));
         assert_eq!(high_price_entry_stop_cap(dec!(0.79)), Some(dec!(45)));
-        assert_eq!(high_price_entry_stop_cap(dec!(0.80)), None);
-        assert_eq!(high_price_entry_stop_cap(dec!(0.88)), None);
+        assert_eq!(high_price_entry_stop_cap(dec!(0.80)), Some(dec!(50)));
+        assert_eq!(high_price_entry_stop_cap(dec!(0.88)), Some(dec!(50)));
 
         assert!(!partial_stop_allowed_for_entry(
             dec!(0.88),

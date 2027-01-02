@@ -264,6 +264,23 @@ pub struct TradeLine {
     /// definition. `"none"` when the token's book never produced a mid (no
     /// regime samples reached the state machine).
     pub regime: String,
+    /// Entry-time snapshot of the token's `MarketRegime` captured on the first
+    /// opening BUY fill so regime bucketing can distinguish entry conditions
+    /// from close conditions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_regime: Option<String>,
+    /// Entry-time macro regime (`normal`/`elevated`/`panic`/`unsure`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_macro_regime: Option<String>,
+    /// Entry-time per-asset spot microstructure regime (`AssetSpotRegime`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_spot_regime: Option<String>,
+    /// Entry-time per-asset normalized 3-minute volatility tier (`AssetVolTier`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_vol_tier: Option<String>,
+    /// Entry-time 6-state L2 microstructure pattern (`MarketPattern`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_pattern: Option<String>,
 }
 
 /// Aggregate trade statistics over the realized equity curve.
@@ -590,6 +607,10 @@ pub struct BacktestReport {
     pub maker_rebate_usd: Decimal,
     /// True when the replay had to force `Mode::Dry` (it always does).
     pub forced_dry: bool,
+    /// Opt-in 8-stage profiling breakdown (`--backtest-profile`). Omitted from
+    /// JSON when disabled so default reports stay byte-identical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<super::profile::BacktestProfileReport>,
 }
 
 impl BacktestReport {
@@ -748,6 +769,9 @@ impl BacktestReport {
             if more > 0 {
                 s.push_str(&format!("    … {more} more\n"));
             }
+        }
+        if let Some(prof) = &self.profile {
+            s.push_str(&prof.render_table());
         }
         s
     }

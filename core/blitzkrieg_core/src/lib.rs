@@ -76,6 +76,7 @@ pub use blitzkrieg_market_api::decimal;
 /// 2026-11-14).
 pub mod cockpit;
 pub mod engine;
+pub mod engine_split;
 /// #363: the account-isolated execution policy rule engine. Strategy emits
 /// signals; THIS module decides whether an entry may place and with what
 /// budget, per account, under the operator's `execution_policy.toml`.
@@ -104,6 +105,9 @@ pub mod lifecycle_gate;
 pub mod logging;
 pub mod maintenance;
 pub mod market;
+/// Deterministic O(1) per-asset synthetic K-line structure & L2 binary
+/// microstructure feature engine (`bk.features(asset)`).
+pub mod market_features;
 pub mod marketdata;
 /// issue #181: the ONE carrier of the win-rate formula (`Tally`). Every
 /// win-rate exit (`trade_db`, `trade_summary`, `backtest`) folds through it so

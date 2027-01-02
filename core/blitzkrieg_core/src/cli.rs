@@ -224,8 +224,8 @@ pub const FLAGS: &[FlagSpec] = &[
     risky(
         "--max-order-notional",
         "<usd>",
-        "Absolute cap on ONE order's notional in USD (default 100).",
-        "the cap is the compiled default (100 USD), not the number you meant to set",
+        "Absolute cap on ONE order's notional in USD (default 0 = unlimited).",
+        "the CLI per-order cap is UNCAPPED (default 0), so only account settings and balance govern",
     ),
     risky(
         "--max-open-notional-usd",
@@ -734,6 +734,53 @@ pub const FLAGS: &[FlagSpec] = &[
          is refused.",
     ),
     flag(
+        "--backtest-profile",
+        "",
+        "Replay-only: enable the opt-in 8-stage HDR latency profiler and include \
+         the per-stage timing breakdown in the report (zero overhead when off).",
+    ),
+    flag(
+        "--backtest-jobs",
+        "<n>",
+        "Replay-only: number of isolated parallel worker threads (default 1).",
+    ),
+    flag(
+        "--backtest-parallel-by",
+        "<axis>",
+        "Replay-only: parallelization axis (time|strategies|assets) when \
+         --backtest-jobs > 1 or running matrix comparisons.",
+    ),
+    flag(
+        "--backtest-warmup-sec",
+        "<sec>",
+        "Replay-only: warmup history seconds prepended to each slice in \
+         time-segment parallel backtests (default 300).",
+    ),
+    flag(
+        "--backtest-sweep",
+        "<strategy>:<knob>=<v1,v2,...>",
+        "Replay-only: repeatable parameter sweep axis executed as a Cartesian \
+         grid across isolated parallel workers.",
+    ),
+    flag(
+        "--convert-bkbin",
+        "<out.bkbin>",
+        "Replay-only: convert the --backtest JSONL archive into a lossless \
+         compact binary .bkbin corpus and exit.",
+    ),
+    flag(
+        "--dump-bkbin",
+        "<out.jsonl>",
+        "Replay-only: export a --backtest .bkbin archive (or multi-segment \
+         directory) back to JSONL and exit.",
+    ),
+    flag(
+        "--native-strategies",
+        "",
+        "Opt-in: execute canonical 5m strategies via their native Rust \
+         dual-track implementation instead of the Lua sandbox.",
+    ),
+    flag(
         "--onchain-fills",
         "<activity.jsonl>",
         "#355: seed the onchain pull universe from an /activity ledger file instead \
@@ -1229,7 +1276,7 @@ mod tests {
     #[test]
     fn a_misspelled_limit_names_the_limit_and_the_consequence() {
         for (typo, meant, consequence) in [
-            ("--max-notinal", "--max-order-notional", "100 USD"),
+            ("--max-notinal", "--max-order-notional", "UNCAPPED"),
             ("--max-order-notional-p", "--max-order-notional-pct", "OFF"),
             ("--max-open-notional", "--max-open-notional-usd", "UNCAPPED"),
             ("--max-daily-losses", "--max-daily-loss", "no budget"),

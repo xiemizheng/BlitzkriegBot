@@ -56,7 +56,9 @@ pub use policies::{
 };
 mod pricing;
 mod risk_admission;
+mod risk_profile;
 mod round_duration;
+mod sdare;
 mod settlement_orders;
 pub(crate) mod signal_audit;
 mod slow_mm_control;
@@ -217,6 +219,9 @@ pub struct Core {
     /// Per-position cooldown timestamp (ms) throttling `exit-hedge-maker:`
     /// cancel/replace cycles to prevent sub-second venue cancel-rate storms.
     hedge_exit_maker_cooldown_ms: std::collections::HashMap<String, i64>,
+    maker_harvest_cooldown_ms: std::collections::HashMap<String, i64>,
+    maker_harvest_peak_bid: std::collections::HashMap<String, Decimal>,
+    maker_harvest_tranches_done: std::collections::HashMap<String, u8>,
     /// Maker-first stop hedge: per-position record of the one maker wait a
     /// stop gets (start time + the books it started against). Present = the
     /// wait was already granted, so a vanished maker escalates to taker
@@ -287,6 +292,9 @@ pub struct Core {
     persisted_enabled_extensions: Vec<String>,
     /// Shadow Evolution (opt-in; disabled by default).
     shadow_evolution: ShadowEvolution,
+    /// Replay counterfactual `--backtest-knob` registry override preserved across
+    /// `rewire_hot_params` calls triggered by Smart Routing transitions.
+    hot_params_override: Option<std::sync::Arc<crate::registry::ParamRegistry>>,
     /// Closed-trade log — the durable SQL carrier (schema v4), when a store is
     /// wired. `None` = no store (backtester / in-process tests): every trade
     /// write then reports `WriteOutcome::Refused`/`StoreError::Backend` instead
@@ -390,7 +398,7 @@ pub struct Core {
     /// hand every id to ITS venue's executor — the queue is take-once, and a
     /// sibling executor swallowing another venue's id would strand the cancel
     /// forever.
-    pending_venue_cancels: Vec<(String, String)>,
+    pending_venue_cancels: Vec<(String, String, String)>,
     pending_cancels_len: Arc<std::sync::atomic::AtomicUsize>,
     /// Event-driven wakeup for live order executors whenever a pending order or
     /// venue cancel is enqueued, eliminating the fixed tick wait on egress.
@@ -529,6 +537,8 @@ pub struct Core {
     pub(crate) hard_risk_kernel: crate::risk::hard_kernel::HardRiskKernel,
     /// SDARE Layer 2 Adaptive Risk Intelligence engine (ThesisDeath + AdaptiveProfitProtection).
     pub(crate) adaptive_risk_engine: crate::risk::adaptive_engine::AdaptiveRiskEngine,
+    /// Per-account SDARE state (control mode, thresholds, circuit breaker, counterfactuals).
+    pub(crate) account_sdare: HashMap<String, crate::risk::adaptive_engine::AccountSdareState>,
     /// SDARE Layer 3 event-driven liquidity-aware partial Exit Execution Controller.
     pub(crate) exit_controller: crate::unified_kernel::exit_controller::ExitExecutionController,
     /// Settlement + redemption book (issue #175): which positions a market
@@ -1013,13 +1023,15 @@ impl Core {
         &mut self.adaptive_risk_engine
     }
 
-    /// Two-World SDARE status snapshot (Safety Kernel + Adaptive Intelligence).
+    /// Two-World SDARE status snapshot for the default account.
     pub fn sdare_status_view(
         &self,
         max_recent_audits: usize,
     ) -> crate::risk::adaptive_engine::SdareStatusView {
-        self.adaptive_risk_engine
-            .status_view(&self.hard_risk_kernel, max_recent_audits)
+        self.sdare_status_view_for(
+            crate::model::default_account_id().as_str(),
+            max_recent_audits,
+        )
     }
 
     /// Access the SDARE Layer 3 Exit Execution Controller.

@@ -234,15 +234,15 @@ async fn risk_set_systemic_persists_max_positions_and_share_band_on_boot() {
 }
 
 #[tokio::test]
-async fn boot_reconciles_legacy_size_pct_and_policy_budget_ratio_fail_closed() {
+async fn boot_prefers_authoritative_size_pct_over_stale_policy_budget_ratio() {
     use rust_decimal_macros::dec;
-    let dir = std::env::temp_dir().join(format!("bk-fail-closed-pct-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("bk-ssot-pct-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("risk.sqlite");
 
-    // Seed both legacy BK_SIZE_PCT=10 (10%) and POLICY_BUDGET_RATIO=0.04 (4%):
-    // Fail-Closed migration must pick the tighter 4% bound and never widen.
+    // Seed both authoritative BK_SIZE_PCT=10 (10%) and stale POLICY_BUDGET_RATIO=0.04:
+    // BK_SIZE_PCT in SQLite account_settings is the single source of truth for sizing.
     use crate::store::StoreApi;
     let store = crate::store::SqliteStore::open(&db_path).expect("temp store opens");
     let default_id = crate::account::AccountId::from("default");
@@ -271,8 +271,8 @@ async fn boot_reconciles_legacy_size_pct_and_policy_budget_ratio_fail_closed() {
     c.open_account_risk_db(&db_path).expect("reopen risk db");
     assert_eq!(
         c.config().size_pct,
-        dec!(4),
-        "must pick tighter 4% instead of widening to 10%"
+        dec!(10),
+        "authoritative BK_SIZE_PCT must not be silently downgraded by stale POLICY_BUDGET_RATIO"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -383,7 +383,7 @@ async fn non_default_account_sizing_replays_on_boot_without_polluting_default() 
         &core,
         &registry,
         &peer,
-        r#"{"jsonrpc":"2.0","id":1,"method":"risk.setSystemic","params":{"accountId":"acct_b","sizePct":"7.5","maxPositions":12,"minShares":"3","maxShares":"80"}}"#.to_string(),
+        r#"{"jsonrpc":"2.0","id":1,"method":"risk.setSystemic","params":{"accountId":"acct_b","sizePct":"7.5","maxPositions":12,"minShares":"6","maxShares":"80"}}"#.to_string(),
     )
     .await;
     assert!(res.get("error").is_none(), "acct_b write failed: {res}");
@@ -414,7 +414,7 @@ async fn non_default_account_sizing_replays_on_boot_without_polluting_default() 
     );
     assert_eq!(
         c2.config().account_min_shares.get("acct_b").copied(),
-        Some(dec!(3))
+        Some(dec!(6))
     );
     assert_eq!(
         c2.config().account_max_shares.get("acct_b").copied(),
@@ -602,7 +602,7 @@ async fn non_default_account_risk_set_systemic_takes_effect_immediately_on_order
         &core,
         &registry,
         &peer,
-        r#"{"jsonrpc":"2.0","id":1,"method":"risk.setSystemic","params":{"accountId":"default","sizePct":"2","maxPositions":5,"minShares":"1","maxShares":"500"}}"#.to_string(),
+        r#"{"jsonrpc":"2.0","id":1,"method":"risk.setSystemic","params":{"accountId":"default","sizePct":"2","maxPositions":5,"minShares":"5","maxShares":"500"}}"#.to_string(),
     )
     .await;
     assert!(res_a.get("error").is_none(), "default set failed: {res_a}");
@@ -611,7 +611,7 @@ async fn non_default_account_risk_set_systemic_takes_effect_immediately_on_order
         &core,
         &registry,
         &peer,
-        r#"{"jsonrpc":"2.0","id":2,"method":"risk.setSystemic","params":{"accountId":"acct_b","sizePct":"5","maxPositions":1,"minShares":"1","maxShares":"500"}}"#.to_string(),
+        r#"{"jsonrpc":"2.0","id":2,"method":"risk.setSystemic","params":{"accountId":"acct_b","sizePct":"5","maxPositions":1,"minShares":"5","maxShares":"500"}}"#.to_string(),
     )
     .await;
     assert!(res_b.get("error").is_none(), "acct_b set failed: {res_b}");

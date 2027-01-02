@@ -6,8 +6,49 @@ import { request } from './core.ts'
 
 // ── E26 systemic risk readout (mirror ipc/schema.rs's RiskLimitsResult) ──────
 
-/** WHERE a limit's effective value came from (§4.4) — flag/env/default (toml retired). */
-export type LimitSource = 'default' | 'env' | 'flag'
+/** WHERE a limit's effective value came from (§4.4) — flag/env/sqlite/default. */
+export type LimitSource = 'default' | 'env' | 'sqlite' | 'flag'
+
+/** One enforced limit with provenance and an optional override note. */
+export interface EffectiveBoundView {
+  value: string
+  source: LimitSource | string
+  note?: string
+}
+
+/** Enforced multi-modal capital bulkhead posture (visible even when disabled). */
+export interface EffectiveBulkheadView {
+  enabled: boolean
+  directionalPct: string
+  marketMakingPct: string
+  arbitragePct: string
+  hedgeReservePct: string
+}
+
+/** Complete, authoritative runtime risk profile for one account. */
+export interface EffectiveRiskProfile {
+  accountId: string
+  perOrderCapUsd: EffectiveBoundView
+  sizePct: EffectiveBoundView
+  minBudgetUsd: EffectiveBoundView
+  minEquityUsd: EffectiveBoundView
+  minShares: EffectiveBoundView
+  maxShares: EffectiveBoundView
+  maxPositions: EffectiveBoundView
+  maxPositionsPerAsset: EffectiveBoundView
+  maxSameDirectionPerRound: EffectiveBoundView
+  maxDailyLossUsd: EffectiveBoundView
+  maxDailyLossEquityPct: EffectiveBoundView
+  maxOrderNotionalPct: EffectiveBoundView
+  maxOpenNotionalUsd: EffectiveBoundView
+  maxSingleLossUsd: EffectiveBoundView
+  maxPositionSize: EffectiveBoundView
+  accountMaxConsecutiveLosses: EffectiveBoundView
+  accountCooldownMinutes: EffectiveBoundView
+  strategyMaxConsecutiveLosses: EffectiveBoundView
+  bulkhead: EffectiveBulkheadView
+  cliOverrides: string[]
+}
 
 /**
  * One limit: value AND provenance, together (§4.4) — "35" without "toml" is
@@ -91,8 +132,12 @@ export interface RiskLimitsDoc {
   /** 单笔最小/最大份额。 */
   minShares?: string | number
   maxShares?: string | number
+  /** Maker 挂单超时撤单（秒，0 = 关闭，默认 15s）。 */
+  makerEntryStaleTtlSec?: number
   /** SDARE 1.0 两世界风控视图（安全底座退出敞口 + 自适应智能风险）。 */
   sdare?: SdareStatusView
+  /** 单真源运行时生效风控视图（值 + 来源 + 启动覆写提示）。 */
+  effectiveProfile?: EffectiveRiskProfile
   error?: string
 }
 
@@ -176,12 +221,91 @@ export interface SdareCounterfactualReport {
   attribution: SdareAlphaAttribution
 }
 
+export interface SdareAdaptiveProfitConfigView {
+  min_activation_mfe_pct: string
+  base_giveback_ratio: string
+  tight_giveback_ratio: string
+  expiry_compression_sec: number
+  thin_liquidity_ratio: string
+  partial_reduce_fraction: string
+  decision_ttl_ms: number
+}
+
+export interface SdareThesisDeathConfigView {
+  min_entry_obi: string
+  obi_collapse_threshold: string
+  spot_reversal_bps: string
+  liquidity_collapse_ratio: string
+  spread_widening_mult: string
+  max_price_impact_ratio: string
+  weakening_threshold: string
+  dead_threshold: string
+  decision_ttl_ms: number
+}
+
 export interface SdareStatusView {
+  account_id?: string
   control_mode: 'active' | 'shadow_audit' | 'frozen' | 'rolled_back' | string
+  mode_source?: 'default_safe' | 'persisted' | 'fail_safe_freeze' | string
+  persisted_mode?: 'active' | 'shadow_audit' | 'frozen' | 'rolled_back' | string
+  governing_routine_exits?: boolean
+  evaluated_at_ms?: number | null
+  freeze_reason?: string | null
+  consecutive_exit_rejects?: number
+  adaptive_profit_config?: SdareAdaptiveProfitConfigView
+  thesis_death_config?: SdareThesisDeathConfigView
   open_exit_exposures: SdareOpenExitExposure[]
   active_positions: SdarePositionSnapshot[]
   recent_decisions: SdareDecisionAuditEntry[]
   counterfactual: SdareCounterfactualReport
+}
+
+export interface SdareAdaptiveProfitPatchBody {
+  minActivationMfePct?: string | number
+  baseGivebackRatio?: string | number
+  tightGivebackRatio?: string | number
+  expiryCompressionSec?: number
+  thinLiquidityRatio?: string | number
+  partialReduceFraction?: string | number
+  decisionTtlMs?: number
+}
+
+export interface SdareThesisDeathPatchBody {
+  minEntryObi?: string | number
+  obiCollapseThreshold?: string | number
+  spotReversalBps?: string | number
+  liquidityCollapseRatio?: string | number
+  spreadWideningMult?: string | number
+  maxPriceImpactRatio?: string | number
+  weakeningThreshold?: string | number
+  deadThreshold?: string | number
+  decisionTtlMs?: number
+}
+
+export interface RiskSetSdareBody {
+  accountId?: string
+  controlMode?: 'active' | 'shadow_audit' | 'frozen' | 'rolled_back'
+  adaptiveProfit?: SdareAdaptiveProfitPatchBody
+  thesisDeath?: SdareThesisDeathPatchBody
+  resetDefaults?: boolean
+  reason?: string
+}
+
+export interface SdareSetResultDoc {
+  accountId: string
+  previousMode: string
+  controlMode: string
+  governingRoutineExits: boolean
+  cancelledRestingOrders: number
+  atMs: number
+  actor: string
+  reason?: string
+  persisted: boolean
+  persistence: 'store' | 'none' | string
+  effect: string
+  note: string
+  sdare: SdareStatusView
+  error?: string
 }
 
 /**
@@ -202,6 +326,9 @@ export interface RiskSetSystemicBody {
   maxPositions?: number
   minShares?: string | number
   maxShares?: string | number
+  maxPositionsPerAsset?: number
+  bulkheadEnabled?: boolean
+  makerEntryStaleTtlSec?: number
   reason?: string
 }
 
@@ -303,6 +430,29 @@ export interface ExitSetChange {
  * 时是 SQLite 的 account_exit_policy 行；重启后按同一载体重新解析出同样的值）或 none；每项 applied 带
  * effect=live（新入场下一笔按新值绑定，已开仓位的退出扫描同步跟随）。回执必须
  * 写明 effect 与 persistence，禁止只显示「已保存」。 */
+export interface RiskSetProfilePolicyBody {
+  minBudgetUsd?: string | number
+  minEquityUsd?: string | number
+  rules?: unknown[]
+}
+
+export interface RiskSetProfileBody {
+  accountId?: string
+  systemic?: RiskSetSystemicBody
+  exit?: RiskSetExitBody
+  policy?: RiskSetProfilePolicyBody
+  reason?: string
+}
+
+export interface RiskProfileUpdateDoc {
+  accountId: string
+  appliedSections: string[]
+  persisted: boolean
+  persistence: 'store' | 'none' | string
+  profile: EffectiveRiskProfile
+  error?: string
+}
+
 export interface ExitSetUpdateDoc {
   applied: ExitSetChange[]
   atMs: number
@@ -347,6 +497,18 @@ export const riskApi = {
    */
   riskSetExit: (body: RiskSetExitBody) =>
     request<ExitSetUpdateDoc>('/risk/set-exit', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  /** Atomic single-RPC risk profile update (`risk.setProfile`). */
+  riskSetProfile: (body: RiskSetProfileBody) =>
+    request<RiskProfileUpdateDoc>('/risk/set-profile', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  /** Per-account SDARE adaptive risk mode and threshold update (`risk.setSdare`). */
+  riskSetSdare: (body: RiskSetSdareBody) =>
+    request<SdareSetResultDoc>('/risk/set-sdare', {
       method: 'POST',
       body: JSON.stringify(body),
     }),

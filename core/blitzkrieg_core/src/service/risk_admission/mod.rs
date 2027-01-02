@@ -45,10 +45,11 @@ impl Core {
 
 mod admission;
 pub(crate) mod batched_exec;
-mod exit_jobs;
+pub(crate) mod exit_jobs;
 pub(crate) use exit_jobs::HedgeStopMakerStart;
 mod exits;
 mod freeze;
+mod maker_harvest;
 mod persist;
 
 #[cfg(test)]

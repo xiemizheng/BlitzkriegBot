@@ -172,8 +172,11 @@ pub(crate) async fn handle_risk(
                     .copied()
                     .unwrap_or(c.config().max_shares),
             );
+            doc.maker_entry_stale_ttl_sec =
+                Some(c.config().maker_entry_stale_ttl_ms.max(0) / 1_000);
             doc.persistence_fault = Some(c.persistence_fault_view(&target_account));
-            doc.sdare = Some(c.sdare_status_view(20));
+            doc.sdare = Some(c.sdare_status_view_for(&target_account, 20));
+            doc.effective_profile = Some(c.effective_risk_profile(&target_account));
             if let Some(vars) = &file {
                 crate::cockpit::overlay_risk_limits(vars, &mut doc.exit, &mut doc.account);
             }
@@ -268,7 +271,13 @@ pub(crate) async fn handle_risk(
                                 .filter(|c| {
                                     !matches!(
                                         c.field,
-                                        "sizePct" | "maxPositions" | "minShares" | "maxShares"
+                                        "sizePct"
+                                            | "maxPositions"
+                                            | "minShares"
+                                            | "maxShares"
+                                            | "maxPositionsPerAsset"
+                                            | "bulkheadEnabled"
+                                            | "makerEntryStaleTtlSec"
                                     )
                                 })
                                 .map(|c| (c.field, c.to.clone()))
@@ -338,6 +347,42 @@ pub(crate) async fn handle_risk(
         },
         // Routed here only from `handle_line`'s dispatch, which sends exactly
         // this family's verbs; `&str` matching needs the exhaustive arm.
+        method::RISK_SET_PROFILE => {
+            match serde_json::from_value::<SetRiskProfileParams>(params.clone()) {
+                Err(e) => Err((
+                    Failure::INVALID_PARAMS,
+                    format!("invalid risk.setProfile params: {e}"),
+                    None,
+                )),
+                Ok(p) => {
+                    let actor = match peer {
+                        PeerAuth::SameUid { uid } => format!("uid:{uid}"),
+                        _ => "uid:unknown".to_string(),
+                    };
+                    match core.lock().await.apply_risk_profile(&p, &actor, now_ms()) {
+                        Ok(update) => Ok(serde_json::to_value(update).unwrap_or(Value::Null)),
+                        Err(e) => Err(core_err(e)),
+                    }
+                }
+            }
+        }
+        method::RISK_SET_SDARE => match serde_json::from_value::<SetSdareParams>(params.clone()) {
+            Err(e) => Err((
+                Failure::INVALID_PARAMS,
+                format!("invalid risk.setSdare params: {e}"),
+                None,
+            )),
+            Ok(p) => {
+                let actor = match peer {
+                    PeerAuth::SameUid { uid } => format!("uid:{uid}"),
+                    _ => "uid:unknown".to_string(),
+                };
+                match core.lock().await.apply_sdare_set(&p, &actor, now_ms()) {
+                    Ok(update) => Ok(serde_json::to_value(update).unwrap_or(Value::Null)),
+                    Err(e) => Err(core_err(e)),
+                }
+            }
+        },
         method::RISK_TRADING_WINDOWS_GET => {
             let account = params
                 .get("account")

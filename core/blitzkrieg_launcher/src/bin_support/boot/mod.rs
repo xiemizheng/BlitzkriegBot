@@ -33,6 +33,7 @@ pub(crate) struct Args {
     pub(crate) tick_ms: u64,
     pub(crate) seed_balance: Decimal,
     pub(crate) max_order_notional: Decimal,
+    pub(crate) max_order_notional_explicit: bool,
     pub(crate) max_open_notional: Decimal,
     pub(crate) min_shares: Option<Decimal>,
     pub(crate) max_shares: Option<Decimal>,
@@ -337,6 +338,22 @@ pub(crate) struct Args {
     /// Replay-only Smart Routing (`--auto-route`): mirror live regime-driven
     /// strategy switching during `--backtest`. Refused without `--backtest`.
     pub(crate) auto_route: bool,
+    /// Opt-in 8-stage profiling breakdown during `--backtest`.
+    pub(crate) backtest_profile: bool,
+    /// Number of parallel worker threads for `--backtest` (1 = serial default).
+    pub(crate) backtest_jobs: usize,
+    /// Parallelization axis for `--backtest`: `""` / `"time"` / `"strategies"` / `"assets"`.
+    pub(crate) backtest_parallel_by: String,
+    /// Warmup history (seconds) prepended to each slice in time-parallel backtests.
+    pub(crate) backtest_warmup_sec: i64,
+    /// Parameter sweep axes: `(strategy, knob, values)` from `--backtest-sweep`.
+    pub(crate) backtest_sweeps: Vec<(String, String, Vec<String>)>,
+    /// Optional output path to convert `--backtest` JSONL into a `.bkbin` corpus.
+    pub(crate) convert_bkbin: Option<String>,
+    /// Optional output path to dump `--backtest` `.bkbin` archive(s) back to JSONL.
+    pub(crate) dump_bkbin: Option<String>,
+    /// Opt-in native Rust dual-track for canonical 5m strategies.
+    pub(crate) native_strategies: bool,
     /// MarketRegime evaluation over an archive (E16 / #98): label windows and
     /// score the online state machine against the offline labels.
     pub(crate) regime_eval: Option<String>,
@@ -703,7 +720,7 @@ pub(crate) const DEFAULT_ASSETS: [&str; 4] = ["BTC", "ETH", "SOL", "XRP"];
 
 /// Default archive path, relative to the core's working directory (the repo root
 /// for the production shell).
-pub(crate) const DEFAULT_EVENT_ARCHIVE: &str = "data/archive/events.jsonl";
+pub(crate) const DEFAULT_EVENT_ARCHIVE: &str = "data/archive/events.bkbin";
 
 /// Resolve the market-data capture settings.
 ///

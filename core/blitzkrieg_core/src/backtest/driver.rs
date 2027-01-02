@@ -11,13 +11,22 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt::Write as FmtWrite;
-use strategy_logic::market_regime::MarketRegime;
 use tokio::sync::mpsc;
 
+use super::profile::BacktestProfiler;
 use super::types::{
     BacktestConfig, BacktestReport, Backtester, CashflowReport, ExitPolicyReport, FillStats,
     MAX_MESSAGES, OrderCounts, TradeLine, TradeStats, json_decimal,
 };
+
+#[derive(Debug, Clone)]
+struct EntryRegimeSnapshot {
+    token_regime: String,
+    macro_regime: String,
+    spot_regime: String,
+    vol_tier: String,
+    pattern: String,
+}
 
 /// Event-driven replay driver: a real [`Core`] on a virtual clock.
 pub struct EventBacktester {
@@ -39,7 +48,10 @@ pub struct EventBacktester {
     /// own mid path as the replay delivers it — the strategy_logic reference
     /// definition (300 s window, hysteresis), so a trade's regime label is the
     /// canonical classifier's verdict, never a re-implementation.
-    pub(crate) regimes: HashMap<String, MarketRegime>,
+    pub(crate) regimes: HashMap<String, crate::smart_sizing::FastTokenRegime>,
+    /// First-fill entry regime snapshot keyed by `(condition_id_or_token_id, strategy)`
+    /// so opposite-leg `Merge` closes inherit the opening leg's entry regime.
+    entry_regimes: HashMap<(String, String), EntryRegimeSnapshot>,
     risk_alerts: Vec<String>,
     errors: Vec<String>,
     /// Re-check the invariants the equivalence gate relies on.
@@ -60,6 +72,8 @@ pub struct EventBacktester {
     /// Applied at the top of `run`, before the clock starts: a refusal there
     /// is the ordinary startup `Err`, not a half-applied replay.
     pending_hot_params: Vec<(String, String, String)>,
+    /// Opt-in 8-stage profiler (`--backtest-profile`). `None` = zero overhead.
+    profile: Option<BacktestProfiler>,
 }
 
 impl EventBacktester {
@@ -174,13 +188,33 @@ impl EventBacktester {
             fills: 0,
             trades: Vec::new(),
             regimes: HashMap::new(),
+            entry_regimes: HashMap::new(),
             risk_alerts: Vec::new(),
             errors: Vec::new(),
             checked_events: 0,
             install_error,
             cfg_progress: cfg.progress.take(),
             pending_hot_params: std::mem::take(&mut cfg.hot_params),
+            profile: None,
         }
+    }
+
+    /// Enable or disable the opt-in 8-stage profiler before calling `run`.
+    pub fn with_profile(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.core.set_backtest_profile_enabled(true);
+            self.profile = Some(BacktestProfiler::new());
+        } else {
+            self.core.set_backtest_profile_enabled(false);
+            self.profile = None;
+        }
+        self
+    }
+
+    /// Take the collected profiler so parallel segment runners can merge
+    /// per-stage histograms across workers.
+    pub fn take_profiler(&mut self) -> Option<BacktestProfiler> {
+        self.profile.take()
     }
 
     /// Read-only access to the replayed core (tests, post-run inspection).
@@ -209,10 +243,45 @@ impl EventBacktester {
     /// Advance the virtual clock one maintenance step: the live loop's
     /// `tick` + `engine_evaluate`, in that order.
     fn step(&mut self, now_ms: i64) {
+        let step_t0 = self.profile.is_some().then(std::time::Instant::now);
         if let Err(e) = self.core.tick(now_ms) {
             self.push_error(format!("tick@{now_ms}: {e:?}"));
         }
         self.core.engine_evaluate(now_ms);
+        if let Some(start) = step_t0 {
+            let step_ns = start.elapsed().as_nanos() as u64;
+            let timings = self.core.drain_backtest_strategy_timings();
+            if let Some(prof) = self.profile.as_mut() {
+                let mut strat_sum_ns = 0u64;
+                for t in timings {
+                    if t.marshal_ns > 0 {
+                        prof.tick_ctx_marshal.record_ns(t.marshal_ns);
+                        strat_sum_ns = strat_sum_ns.saturating_add(t.marshal_ns);
+                    }
+                    if t.lua_vm_ns > 0 {
+                        prof.lua_evaluate.record_ns(t.lua_vm_ns);
+                        strat_sum_ns = strat_sum_ns.saturating_add(t.lua_vm_ns);
+                    }
+                    if t.output_ns > 0 {
+                        prof.output_convert.record_ns(t.output_ns);
+                        strat_sum_ns = strat_sum_ns.saturating_add(t.output_ns);
+                    }
+                    if t.on_book_marshal_ns > 0 {
+                        prof.tick_ctx_marshal.record_ns(t.on_book_marshal_ns);
+                        strat_sum_ns = strat_sum_ns.saturating_add(t.on_book_marshal_ns);
+                    }
+                    if t.on_book_vm_ns > 0 {
+                        prof.lua_evaluate.record_ns(t.on_book_vm_ns);
+                        prof.lua_on_book_ns = prof.lua_on_book_ns.saturating_add(t.on_book_vm_ns);
+                        prof.lua_on_book_calls =
+                            prof.lua_on_book_calls.saturating_add(t.on_book_calls);
+                        strat_sum_ns = strat_sum_ns.saturating_add(t.on_book_vm_ns);
+                    }
+                }
+                prof.sim_match_risk_exits
+                    .record_ns(step_ns.saturating_sub(strat_sum_ns));
+            }
+        }
         self.drain();
     }
 
@@ -320,6 +389,7 @@ impl EventBacktester {
     }
 
     fn drain(&mut self) {
+        let drain_t0 = self.profile.is_some().then(std::time::Instant::now);
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 Event::PositionClosed {
@@ -338,6 +408,31 @@ impl EventBacktester {
                     ..
                 } => {
                     let regime = self.regime_of(&token_id);
+                    let entry_scope = if !condition_id.is_empty() {
+                        condition_id.clone()
+                    } else {
+                        token_id.clone()
+                    };
+                    let entry = self
+                        .entry_regimes
+                        .get(&(entry_scope, strategy.clone()))
+                        .cloned();
+                    let (
+                        entry_regime,
+                        entry_macro_regime,
+                        entry_spot_regime,
+                        entry_vol_tier,
+                        entry_pattern,
+                    ) = match entry {
+                        Some(snap) => (
+                            Some(snap.token_regime),
+                            Some(snap.macro_regime),
+                            Some(snap.spot_regime),
+                            Some(snap.vol_tier),
+                            Some(snap.pattern),
+                        ),
+                        None => (None, None, None, None, None),
+                    };
                     self.trades.push(TradeLine {
                         id,
                         asset,
@@ -352,16 +447,69 @@ impl EventBacktester {
                         entry_time_ms,
                         exit_time_ms,
                         regime,
+                        entry_regime,
+                        entry_macro_regime,
+                        entry_spot_regime,
+                        entry_vol_tier,
+                        entry_pattern,
                     });
                 }
                 Event::OrderUpdate { order } => {
+                    let status_label = match order.status {
+                        crate::model::OrderStatus::Pending => "Pending",
+                        crate::model::OrderStatus::Live => "Live",
+                        crate::model::OrderStatus::PartiallyFilled => "PartiallyFilled",
+                        crate::model::OrderStatus::Filled => "Filled",
+                        crate::model::OrderStatus::Cancelled => "Cancelled",
+                        crate::model::OrderStatus::Rejected => "Rejected",
+                        crate::model::OrderStatus::Failed => "Failed",
+                        crate::model::OrderStatus::ForceClosed => "ForceClosed",
+                    };
                     self.order_status
-                        .insert(order.order_id.clone(), format!("{:?}", order.status));
-                    // Latest (size, filled) per order: the fill-rate view (#183)
+                        .insert(order.order_id.clone(), status_label.to_string());
+                    // Latest (size, filled) per order: the fill-rate view
                     // needs what was ASKED for against what TRADED, which the
                     // status alone cannot say.
                     self.order_sizes
                         .insert(order.order_id.clone(), (order.size, order.filled_size));
+                    if order.side == crate::model::Side::Buy
+                        && !crate::risk::is_close_intent(&order.internal_key)
+                        && matches!(
+                            order.status,
+                            crate::model::OrderStatus::PartiallyFilled
+                                | crate::model::OrderStatus::Filled
+                        )
+                    {
+                        let entry_scope = if !order.condition_id.is_empty() {
+                            order.condition_id.clone()
+                        } else {
+                            order.token_id.clone()
+                        };
+                        let key = (entry_scope, order.strategy.clone());
+                        if !self.entry_regimes.contains_key(&key) {
+                            let token_regime = self.regime_of(&order.token_id);
+                            let macro_regime =
+                                self.core.spot_panic_guard.regime_wire_name().to_string();
+                            let (spot_reg, vol_tier) =
+                                self.core.spot_panic_guard.asset_regime(&order.asset);
+                            let pattern = self
+                                .core
+                                .spot_panic_guard
+                                .market_pattern()
+                                .as_str()
+                                .to_string();
+                            self.entry_regimes.insert(
+                                key,
+                                EntryRegimeSnapshot {
+                                    token_regime,
+                                    macro_regime,
+                                    spot_regime: spot_reg.as_str().to_string(),
+                                    vol_tier: vol_tier.as_str().to_string(),
+                                    pattern,
+                                },
+                            );
+                        }
+                    }
                 }
                 Event::Fill { .. } => self.fills += 1,
                 Event::RiskAlert { code, message } => {
@@ -370,6 +518,10 @@ impl EventBacktester {
                 Event::Error { error } => self.push_error(format!("{error:?}")),
                 _ => {}
             }
+        }
+        if let (Some(start), Some(prof)) = (drain_t0, self.profile.as_mut()) {
+            prof.ledger_events_drain
+                .record_ns(start.elapsed().as_nanos() as u64);
         }
     }
 
@@ -473,9 +625,19 @@ impl Backtester for EventBacktester {
         if !pending.is_empty() {
             self.apply_hot_params(pending)?;
         }
+        if !self.core.any_strategy_needs_on_kline() {
+            self.core.set_klines_enabled(false);
+        }
+        if let Some(prof) = self.profile.as_mut() {
+            prof.wall_start = std::time::Instant::now();
+        }
         // The event clock starts at the first event's timestamp — the instant
         // the live core saw its first datum — and only ever moves forward.
+        let io_t0 = self.profile.is_some().then(std::time::Instant::now);
         let mut pending = self.source.next_event();
+        if let (Some(start), Some(prof)) = (io_t0, self.profile.as_mut()) {
+            prof.io_parse.record_ns(start.elapsed().as_nanos() as u64);
+        }
         let mut clock = pending.as_ref().map(|p| p.at_ms.max(0)).unwrap_or(0);
         let start_at_ms = clock;
         let mut end_at_ms = clock;
@@ -555,8 +717,31 @@ impl Backtester for EventBacktester {
             }
             // Late/out-of-order events still get the current clock (never a
             // backwards jump) — the source counts them separately.
+            let ing_t0 = self.profile.is_some().then(std::time::Instant::now);
             self.observe_regime_mid(&te.event, at);
             self.core.engine_on_data(te.event, clock);
+            if let Some(start) = ing_t0 {
+                let ing_ns = start.elapsed().as_nanos() as u64;
+                let timings = self.core.drain_backtest_strategy_timings();
+                if let Some(prof) = self.profile.as_mut() {
+                    let mut ob_sum = 0u64;
+                    for t in timings {
+                        if t.on_book_marshal_ns > 0 {
+                            prof.tick_ctx_marshal.record_ns(t.on_book_marshal_ns);
+                            ob_sum = ob_sum.saturating_add(t.on_book_marshal_ns);
+                        }
+                        if t.on_book_vm_ns > 0 {
+                            prof.lua_evaluate.record_ns(t.on_book_vm_ns);
+                            prof.lua_on_book_ns =
+                                prof.lua_on_book_ns.saturating_add(t.on_book_vm_ns);
+                            prof.lua_on_book_calls =
+                                prof.lua_on_book_calls.saturating_add(t.on_book_calls);
+                            ob_sum = ob_sum.saturating_add(t.on_book_vm_ns);
+                        }
+                    }
+                    prof.book_rebuild.record_ns(ing_ns.saturating_sub(ob_sum));
+                }
+            }
             self.checked_events += 1;
             delivered += 1;
             end_at_ms = clock;
@@ -568,7 +753,11 @@ impl Backtester for EventBacktester {
                 last_beat = std::time::Instant::now();
             }
             self.drain();
+            let io_t0 = self.profile.is_some().then(std::time::Instant::now);
             pending = self.source.next_event();
+            if let (Some(start), Some(prof)) = (io_t0, self.profile.as_mut()) {
+                prof.io_parse.record_ns(start.elapsed().as_nanos() as u64);
+            }
         }
 
         // Tail: keep ticking so maker escalations and pending exits resolve
@@ -588,6 +777,7 @@ impl Backtester for EventBacktester {
         // Pull the last events out (a final close may have been emitted).
         self.drain();
 
+        let fin_t0 = self.profile.is_some().then(std::time::Instant::now);
         // Diagnostics are taken as of the end of the *virtual* run: the host
         // clock would make every book look years stale in an offline replay.
         let feed = self.core.engine_stats_at(clock);
@@ -637,6 +827,15 @@ impl Backtester for EventBacktester {
             "source delivered a different event count"
         );
 
+        if let (Some(start), Some(prof)) = (fin_t0, self.profile.as_mut()) {
+            prof.ledger_events_drain
+                .record_ns(start.elapsed().as_nanos() as u64);
+        }
+        let profile = self
+            .profile
+            .as_ref()
+            .map(|p| p.finalize(delivered, 1, "serial"));
+
         Ok(BacktestReport {
             source: self.source.describe(),
             source_stats: stats,
@@ -681,6 +880,7 @@ impl Backtester for EventBacktester {
             // (`--maker-rebate`); zero when off (the pre-rebate shape).
             maker_rebate_usd: self.core.modeled_maker_rebate_usd(),
             forced_dry: true,
+            profile,
         })
     }
 }

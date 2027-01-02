@@ -324,7 +324,7 @@ export type MarketType =
   | 'bot'
 
 export const MARKET_TYPE_LABELS: Record<MarketType, string> = {
-  prediction: '事件合约',
+  prediction: '预测',
   spot: '现货市场',
   margin: '杠杆现货',
   futures: '合约市场',
@@ -458,6 +458,8 @@ export interface Position {
   pairBreakdown?: string
   /** Underlying position IDs when UP+DOWN open legs are collapsed into one PAIR row. */
   pairLegIds?: string[]
+  /** Explicit disclosure shown in the force-close confirm modal when closing closes full underlying legs beyond the displayed slice. */
+  pairCloseSummary?: string
 }
 
 /**

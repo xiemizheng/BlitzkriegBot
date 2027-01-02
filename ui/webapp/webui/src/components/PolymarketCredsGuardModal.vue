@@ -1,17 +1,18 @@
 <script setup lang="ts">
 /**
- * 存量用户钱包凭证强制配置弹窗（dry 与 live 一视同仁）。
+ * Polymarket 账户钱包凭证配置提醒弹窗。
  *
- * 只要内核尚未同时解析 POLYMARKET_PRIVATE_KEY 与 POLYMARKET_FUNDER_ADDRESS，
- * 无论当前处于 dry 还是 live 模式，均强制弹出拦截，引导用户补齐钱包信息并
- * 直接写入内核内置的 default 账户凭证存储。
+ * 仅当存在明确绑定 `venue === 'polymarket'` 的账户，且该账户尚未同时解析
+ * POLYMARKET_PRIVATE_KEY 与 POLYMARKET_FUNDER_ADDRESS 时弹出提醒，
+ * 引导用户补齐该 Polymarket 账户的独立钱包凭证。不会拦截 predictfun / kalshi /
+ * polysimulator 或未绑定交易所的账户，并支持点击「稍后配置」暂时关闭。
  *
  * 保存后：
- * 1. 直接将 POLYMARKET_PRIVATE_KEY 与 POLYMARKET_FUNDER_ADDRESS 加密持久化并热同步至进程环境
- *    （`default` 为内核保留账户，不能也不需要通过 `account.create` 显式创建）；
+ * 1. 直接将 POLYMARKET_PRIVATE_KEY 与 POLYMARKET_FUNDER_ADDRESS 加密持久化到该账户
+ *    并实时热加载；
  * 2. Chainlink 喂价在 2 秒内自动用私钥派生 CLOB L2 凭证并热升级至官方 PolyBolt 60s TWAP。
  *
- * 凭据纪律（§9.4）：组件不持有任何凭据字面量；输入仅存在于表单草稿，保存后立即清空。
+ * 凭据纪律：组件不持有任何凭据字面量；输入仅存在于表单草稿，保存后立即清空。
  */
 import { computed, onMounted, ref, watch } from 'vue'
 import {
@@ -49,6 +50,12 @@ const draft = ref<Record<string, string>>({
   POLYMARKET_FUNDER_ADDRESS: '',
 })
 
+const targetPolymarketAccount = computed(
+  () => store.accounts.find((a) => a.venue === 'polymarket') ?? null,
+)
+
+const targetAccountId = computed(() => targetPolymarketAccount.value?.id ?? 'polymarket')
+
 const resolvedSet = computed(() => {
   const s = new Set<string>()
   for (const row of credRows.value) {
@@ -64,7 +71,11 @@ const missingKeys = computed(() =>
 )
 
 const needsWalletSetup = computed(
-  () => loaded.value && store.connected && missingKeys.value.length > 0,
+  () =>
+    loaded.value &&
+    store.connected &&
+    targetPolymarketAccount.value !== null &&
+    missingKeys.value.length > 0,
 )
 
 const open = computed(() => needsWalletSetup.value && !dismissedAfterSave.value)
@@ -76,9 +87,15 @@ const canSubmit = computed(() => {
 
 async function checkCredentials(): Promise<void> {
   if (!store.connected || checking.value) return
+  const target = targetPolymarketAccount.value
+  if (!target) {
+    loaded.value = true
+    credRows.value = []
+    return
+  }
   checking.value = true
   try {
-    const doc = await api.marketCredentials()
+    const doc = await api.marketCredentials({ accountId: target.id })
     credRows.value = Array.isArray(doc.rows) ? doc.rows : []
     loaded.value = true
     if (missingKeys.value.length === 0) {
@@ -94,12 +111,12 @@ async function checkCredentials(): Promise<void> {
 
 async function submit(): Promise<void> {
   if (!canSubmit.value) return
+  const target = targetPolymarketAccount.value
+  if (!target) return
   busy.value = true
   error.value = null
   okMsg.value = null
   try {
-    // `default` 为内核零配置保留账户（account.create 会显式拒绝 `default`），
-    // 直接加密保存 POLYMARKET_PRIVATE_KEY 与 POLYMARKET_FUNDER_ADDRESS 并热加载即可。
     const vars: Record<string, string> = {}
     for (const k of REQUIRED_WALLET_KEYS) {
       const val = (draft.value[k] ?? '').trim()
@@ -107,13 +124,13 @@ async function submit(): Promise<void> {
     }
     const res = await api.marketCredentialsSet({
       plugin: 'polymarket',
+      accountId: target.id,
       vars,
-      reason: 'panel default-wallet-setup',
+      reason: `panel wallet-setup ${target.id}`,
     })
     if (res.error) throw new Error(res.error)
 
-    okMsg.value =
-      '已为 default 账户加密保存钱包凭证并热加载至内核；Chainlink 将在 2 秒内自动派生 CLOB L2 凭证并接入官方 PolyBolt 60s TWAP。'
+    okMsg.value = `已为账户 ${target.id} 独立加密保存钱包凭证并热加载至内核。`
     savedThisSession.value = true
     draft.value = {
       POLYMARKET_PRIVATE_KEY: '',
@@ -141,7 +158,7 @@ onMounted(() => {
 
 <template>
   <Teleport to="body">
-    <!-- 强制弹窗：禁用遮罩点击关闭，不提供未保存跳过入口 -->
+    <!-- 仅在存在未配齐凭证的 Polymarket 账户时弹出；支持「稍后配置」关闭，避免阻塞其他交易所操作 -->
     <div
       v-if="open"
       role="alertdialog"
@@ -155,7 +172,7 @@ onMounted(() => {
           <ShieldAlert class="size-5 shrink-0 text-down" />
           <div class="min-w-0 flex-1">
             <h3 id="poly-creds-guard-title" class="text-[14px] font-semibold text-fg">
-              请先为 default 账户配置 Polymarket 钱包凭证
+              请为 {{ targetAccountId }} 账户配置 Polymarket 钱包凭证
             </h3>
             <p class="mt-0.5 text-[11.5px] text-faint-fg">
               模拟盘（DRY）与实盘（LIVE）一视同仁 · 缺少钱包凭证将无法接入官方 PolyBolt 行情与正确交易
@@ -170,7 +187,7 @@ onMounted(() => {
             检测到内核缺失
             <code class="font-mono font-semibold text-down">POLYMARKET_PRIVATE_KEY</code> 或
             <code class="font-mono font-semibold text-down">POLYMARKET_FUNDER_ADDRESS</code>。
-            填写下方钱包信息后，系统将直接配置至内置 <code class="font-mono font-semibold">default</code> 账户并通过钱包私钥自动派生
+            填写下方钱包信息后，系统将直接配置至账户 <code class="font-mono font-semibold">{{ targetAccountId }}</code> 并通过钱包私钥自动派生
             <code class="font-mono">API_KEY / SECRET / PASSPHRASE</code>，<strong>2 秒内热加载生效，无需重启</strong>。
           </div>
 
@@ -179,7 +196,7 @@ onMounted(() => {
             <div class="flex items-center justify-between">
               <div class="flex items-center gap-1.5">
                 <KeyRound class="size-3.5 text-primary" />
-                <span class="label-micro">default 账户钱包配置（仅下行加密落盘，永不回显）</span>
+                <span class="label-micro">{{ targetAccountId }} 账户钱包配置（仅下行加密落盘，永不回显）</span>
               </div>
               <span class="text-[11px] text-faint-fg">
                 已解析 {{ REQUIRED_WALLET_KEYS.length - missingKeys.length }}/{{ REQUIRED_WALLET_KEYS.length }}
@@ -261,7 +278,7 @@ onMounted(() => {
                 → 点击右上角头像 → <strong>Profile / Deposit</strong> 复制你的 Polymarket 代理钱包地址（<code class="font-mono text-fg">0x...</code>）；若使用 0 余额空钱包测试，直接填写该钱包自身的 <code class="font-mono text-fg">0x</code> 公钥地址即可。
               </li>
               <li>
-                点击下方「保存并配置 default 账户」后，系统将本地加密持久化保存并热加载，<strong>2 秒内自动接入官方 PolyBolt Chainlink 60s TWAP</strong>。
+                点击下方「保存并配置 {{ targetAccountId }} 账户」后，系统将本地加密持久化保存并热加载，<strong>2 秒内自动接入官方 PolyBolt Chainlink 60s TWAP</strong>。
               </li>
             </ol>
           </div>
@@ -297,12 +314,21 @@ onMounted(() => {
               关闭窗口
             </Button>
             <Button
+              v-else
+              variant="ghost"
+              size="sm"
+              :disabled="busy"
+              @click="dismissedAfterSave = true"
+            >
+              稍后配置
+            </Button>
+            <Button
               variant="gold"
               size="sm"
               :disabled="!canSubmit"
               @click="submit"
             >
-              {{ busy ? '保存中…' : '保存并配置 default 账户' }}
+              {{ busy ? '保存中…' : `保存并配置 ${targetAccountId} 账户` }}
             </Button>
           </div>
         </div>

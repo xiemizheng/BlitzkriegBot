@@ -292,25 +292,21 @@ fn managed_strategies_pool_is_unique_and_consistent_across_regimes() {
         ]
     );
 
-    // Elevated regime (> 2.5% 1h move without panic drop): genuinely narrows pool
-    // to elevated-compatible specialists only (`Normal != Elevated`).
+    // Elevated regime (> 2.5% 1h move without panic drop): admits all 12 canonical
+    // elevated-eligible strategies while pruned strategies stay excluded; Panic/Unsure stay fail-closed.
     let t0 = 1_700_000_000_000i64;
     g.on_spot("BTC", dec!(60000), t0);
     g.on_spot("BTC", dec!(61600), t0 + 120_000);
     assert_eq!(g.level(), SpotPanicLevel::Elevated);
     let elev_pool = g.eligible_pool_for_regime();
-    assert!(
-        elev_pool.len() < managed.len(),
-        "Elevated macro regime must strictly narrow the Normal pool"
-    );
-    assert_eq!(
-        elev_pool,
-        vec![
-            "elevated_vol_breakout_maker",
-            "elevated_mid_surge_5m_maker",
-            "mined_panic_flight_winner_g1_1",
-        ]
-    );
+    assert_eq!(elev_pool.len(), managed.len());
+    assert!(!elev_pool.contains(&"early_impulse_5m_taker"));
+    assert!(!elev_pool.contains(&"mined_panic_flight_winner_g1_1"));
+    assert!(elev_pool.contains(&"elevated_vol_breakout_maker"));
+    assert!(elev_pool.contains(&"elevated_mid_surge_5m_maker"));
+    assert!(elev_pool.contains(&"kline_structure_edge_5m_maker"));
+    assert!(elev_pool.contains(&"volatile_shock_fade_5m_maker"));
+    assert!(elev_pool.contains(&"late_lockin_5m_taker"));
     assert_eq!(
         g.active_strategy_pool(),
         vec!["elevated_vol_breakout_maker".to_string()]
@@ -949,11 +945,13 @@ fn smart_route_micro_vol_pool_activates_elevated_and_panic_makers_without_macro_
     assert_eq!(g.micro_vol_tier(t0 + 30_000), MicroVolTier::Calm);
     assert!(!g.take_micro_vol_tier_changed());
     let calm_pool = g.smart_route_target_pool(t0 + 30_000);
-    assert!(calm_pool.contains(&"early_impulse_5m_taker"));
-    assert!(calm_pool.contains(&"mid_band_impulse_5m_taker"));
-    assert!(calm_pool.contains(&"thin_book_spread_5m_maker"));
+    assert!(!calm_pool.contains(&"early_impulse_5m_taker"));
+    assert!(!calm_pool.contains(&"mid_band_impulse_5m_taker"));
+    assert!(!calm_pool.contains(&"thin_book_spread_5m_maker"));
+    assert!(calm_pool.contains(&"btc_vol_breakout_5m_taker"));
+    assert!(calm_pool.contains(&"kline_structure_edge_5m_maker"));
     assert!(calm_pool.contains(&"mid_reversion_5m_taker"));
-    assert!(!calm_pool.contains(&"elevated_vol_breakout_maker"));
+    assert!(calm_pool.contains(&"elevated_vol_breakout_maker"));
 
     // 22 bps 3m range (>= 18 bps micro-vol, below macro 100 bps Elevated threshold):
     // raises edge-triggered micro-vol transition while staying in Active vol tier (<24 bps).
@@ -967,12 +965,13 @@ fn smart_route_micro_vol_pool_activates_elevated_and_panic_makers_without_macro_
     assert!(!g.take_micro_vol_tier_changed());
     let elev_pool = g.smart_route_target_pool(t0 + 60_000);
     assert!(elev_pool.contains(&"btc_vol_breakout_5m_taker"));
-    assert!(elev_pool.contains(&"mid_band_impulse_5m_taker"));
-    assert!(elev_pool.contains(&"mined_panic_flight_winner_g1_1"));
+    assert!(elev_pool.contains(&"kline_structure_edge_5m_maker"));
+    assert!(elev_pool.contains(&"elevated_vol_breakout_maker"));
+    assert!(!elev_pool.contains(&"mined_panic_flight_winner_g1_1"));
 
     // 32 bps 3m range (>= 24 bps normalized HighVol, still below macro Panic):
     // BTC transitions into HighVol + VolExpansion and routes ONLY high-vol
-    // specialists (unlocking mined_panic_flight, suppressing directional/mid-band & thin_book).
+    // specialists (suppressing TrendClean/Calm-only directional & reversion engines).
     g.on_spot("BTC", dec!(60192), t0 + 90_000);
     g.tick(t0 + 91_000);
     g.tick(t0 + 92_000);
@@ -981,11 +980,13 @@ fn smart_route_micro_vol_pool_activates_elevated_and_panic_makers_without_macro_
     assert!(!g.take_micro_vol_tier_changed());
     let normal_high_micro_pool = g.smart_route_target_pool(t0 + 92_000);
     assert!(normal_high_micro_pool.contains(&"elevated_vol_breakout_maker"));
-    assert!(normal_high_micro_pool.contains(&"mined_panic_flight_winner_g1_1"));
+    assert!(normal_high_micro_pool.contains(&"volatile_shock_fade_5m_maker"));
+    assert!(normal_high_micro_pool.contains(&"btc_vol_breakout_5m_taker"));
+    assert!(normal_high_micro_pool.contains(&"kline_structure_edge_5m_maker"));
     assert!(!normal_high_micro_pool.contains(&"mid_band_impulse_5m_taker"));
-    assert!(!normal_high_micro_pool.contains(&"btc_vol_breakout_5m_taker"));
     assert!(!normal_high_micro_pool.contains(&"thin_book_spread_5m_maker"));
     assert!(!normal_high_micro_pool.contains(&"mid_reversion_5m_taker"));
+    assert!(!normal_high_micro_pool.contains(&"mined_panic_flight_winner_g1_1"));
 
     // 60s hysteresis: refresh at t0+180s (still 32 bps range -> holds until t0+240s);
     // at t0+215s the 3m range drops to ~10 bps (Calm), yet High-Vol holds inside 60s
@@ -998,7 +999,8 @@ fn smart_route_micro_vol_pool_activates_elevated_and_panic_makers_without_macro_
     assert!(!g.take_micro_vol_tier_changed());
     let hold_pool = g.smart_route_target_pool(t_cool);
     assert!(hold_pool.contains(&"elevated_vol_breakout_maker"));
-    assert!(!hold_pool.contains(&"thin_book_spread_5m_maker"));
+    assert!(!hold_pool.contains(&"sol_xrp_late_confirm_taker"));
+    assert!(!hold_pool.contains(&"mid_reversion_5m_taker"));
     let t_recovered = t0 + 245_000;
     g.on_spot("BTC", dec!(60192), t_recovered);
     g.tick(t_recovered);
@@ -1009,9 +1011,11 @@ fn smart_route_micro_vol_pool_activates_elevated_and_panic_makers_without_macro_
         "Elevated -> Calm recovery after 60s hysteresis must trigger immediate rebalance"
     );
     let recovered_pool = g.smart_route_target_pool(t_recovered + 1_000);
-    assert!(recovered_pool.contains(&"early_impulse_5m_taker"));
-    assert!(recovered_pool.contains(&"thin_book_spread_5m_maker"));
-    assert!(!recovered_pool.contains(&"elevated_vol_breakout_maker"));
+    assert!(!recovered_pool.contains(&"early_impulse_5m_taker"));
+    assert!(!recovered_pool.contains(&"thin_book_spread_5m_maker"));
+    assert!(recovered_pool.contains(&"sol_xrp_late_confirm_taker"));
+    assert!(recovered_pool.contains(&"kline_structure_edge_5m_maker"));
+    assert!(recovered_pool.contains(&"elevated_vol_breakout_maker"));
 }
 
 #[test]
@@ -1074,13 +1078,13 @@ fn smart_route_ev_quality_suppresses_wide_spread_short_reversal_and_weak_momentu
             "BTC",
             "btc_vol_breakout_5m_taker",
             true,
-            dec!(0.93),
-            Some(dec!(0.92)),
+            dec!(0.94),
             Some(dec!(0.93)),
+            Some(dec!(0.94)),
             120,
             t1,
         )
-        .expect("breakout specialist > 0.92 with 120s left must be rejected");
+        .expect("breakout specialist > 0.93 with 120s left must be rejected");
     assert!(err_chop_tail.contains("smart_route_asymmetric_tail"));
     assert!(
         g.blocks_smart_route_ev_quality(
@@ -1267,17 +1271,18 @@ fn market_pattern_recognition_classifies_all_microstructures_and_enforces_dwell(
     assert_eq!(g_trend.asset_regime("BTC").0, AssetSpotRegime::TrendClean);
     assert!(g_trend.take_pattern_changed());
     let trend_pool = g_trend.smart_route_target_pool(t_trend);
-    assert!(trend_pool.contains(&"early_impulse_5m_taker"));
+    assert!(!trend_pool.contains(&"early_impulse_5m_taker"));
+    assert!(!trend_pool.contains(&"mined_panic_flight_winner_g1_1"));
+    assert!(!trend_pool.contains(&"thin_book_spread_5m_maker"));
     assert!(trend_pool.contains(&"mid_band_impulse_5m_taker"));
     assert!(trend_pool.contains(&"btc_vol_breakout_5m_taker"));
     assert!(trend_pool.contains(&"elevated_vol_breakout_maker"));
-    assert!(trend_pool.contains(&"mined_panic_flight_winner_g1_1"));
-    assert!(trend_pool.contains(&"thin_book_spread_5m_maker"));
-    assert!(!trend_pool.contains(&"mid_reversion_5m_taker"));
+    assert!(trend_pool.contains(&"kline_structure_edge_5m_maker"));
+    assert!(trend_pool.contains(&"mid_reversion_5m_taker"));
 
     // 2. Defensive preemption: ChopWhipsaw on BTC (>=2 round-open flips + low ER < 0.35)
-    //    preempts TrendClean on BTC immediately — blocks breakouts on BTC while
-    //    allowing contrarian mid_reversion, without contaminating unaffected SOL.
+    //    preempts TrendClean on BTC immediately and tightens same-direction cap to 2,
+    //    while keeping proven active strategies eligible and unaffected SOL calm.
     let chop_prices = [
         dec!(60000),
         dec!(60030),
@@ -1294,26 +1299,7 @@ fn market_pattern_recognition_classifies_all_microstructures_and_enforces_dwell(
     g_trend.tick(t_chop);
     assert_eq!(g_trend.market_pattern(), MarketPattern::ChopWhipsaw);
     assert_eq!(g_trend.asset_regime("BTC").0, AssetSpotRegime::ChopWhipsaw);
-    assert!(
-        g_trend
-            .blocks_smart_route_v3_admission(
-                "BTC",
-                "btc_vol_breakout_5m_taker",
-                Some(strategy_logic::market_regime::Regime::Range),
-            )
-            .is_some(),
-        "ChopWhipsaw on BTC must block btc_vol_breakout on BTC"
-    );
-    assert!(
-        g_trend
-            .blocks_smart_route_v3_admission(
-                "BTC",
-                "thin_book_spread_5m_maker",
-                Some(strategy_logic::market_regime::Regime::Range),
-            )
-            .is_some(),
-        "ChopWhipsaw on BTC must block thin_book_spread on BTC"
-    );
+    assert_eq!(g_trend.effective_same_direction_cap("BTC", 4), 1);
     assert!(
         g_trend
             .blocks_smart_route_v3_admission(
@@ -1364,10 +1350,12 @@ fn market_pattern_recognition_classifies_all_microstructures_and_enforces_dwell(
     assert_eq!(g_sq.market_pattern(), MarketPattern::VolSqueeze);
     let sq_pool = g_sq.smart_route_target_pool(t_sq);
     assert!(sq_pool.contains(&"btc_vol_breakout_5m_taker"));
-    assert!(sq_pool.contains(&"early_impulse_5m_taker"));
+    assert!(sq_pool.contains(&"kline_structure_edge_5m_maker"));
+    assert!(!sq_pool.contains(&"mid_band_impulse_5m_taker"));
+    assert!(!sq_pool.contains(&"early_impulse_5m_taker"));
 
     // 5. ThinBookStress / Per-Asset LiquidityStress: drained tokens on BTC halt
-    //    ALL strategies on BTC (including thin_book_spread_5m_maker!).
+    //    ALL strategies on BTC.
     let mut g_thin = SpotPanicGuard::default();
     g_thin.on_spot("BTC", dec!(60000), base_slot_ms);
     for tok in ["tok-a", "tok-b"] {
@@ -1393,13 +1381,13 @@ fn market_pattern_recognition_classifies_all_microstructures_and_enforces_dwell(
     let thin_pool = g_thin.smart_route_target_pool(t_thin + 600);
     assert!(
         thin_pool.is_empty(),
-        "LiquidityStress on the sole tracked asset must pause all entries (never run thin_book_spread into a draining book): {thin_pool:?}"
+        "LiquidityStress on the sole tracked asset must pause all entries into a draining book: {thin_pool:?}"
     );
     assert!(
         g_thin
             .blocks_smart_route_v3_admission(
                 "BTC",
-                "thin_book_spread_5m_maker",
+                "btc_vol_breakout_5m_taker",
                 Some(strategy_logic::market_regime::Regime::Range),
             )
             .is_some()
@@ -1746,13 +1734,15 @@ fn causal_high_vol_routing_gate_routes_only_volatile_native_makers_at_30bps() {
     let _ = g.take_pattern_changed();
     let calm_pool = g.smart_route_target_pool(t0 + 20_000);
     assert!(calm_pool.contains(&"btc_vol_breakout_5m_taker"));
-    assert!(calm_pool.contains(&"early_impulse_5m_taker"));
-    assert!(calm_pool.contains(&"mid_band_impulse_5m_taker"));
-    assert!(calm_pool.contains(&"thin_book_spread_5m_maker"));
+    assert!(calm_pool.contains(&"kline_structure_edge_5m_maker"));
+    assert!(calm_pool.contains(&"sol_xrp_late_confirm_taker"));
+    assert!(!calm_pool.contains(&"early_impulse_5m_taker"));
+    assert!(!calm_pool.contains(&"mid_band_impulse_5m_taker"));
+    assert!(!calm_pool.contains(&"thin_book_spread_5m_maker"));
 
     // 2. Realized 180s range crosses >= 30 bps (35 bps move, still Normal macro regime):
     //    BTC enters HighVol + VolExpansion and routes ONLY high-vol / convex engines,
-    //    suppressing btc_vol_breakout & thin_book_spread while unlocking mined_panic_flight.
+    //    suppressing Active-only engines while unlocking HighVol specialists.
     let t_hi = t0 + 40_000;
     g.on_spot("BTC", dec!(60210), t_hi);
     assert_eq!(g.level(), SpotPanicLevel::Normal);
@@ -1763,15 +1753,16 @@ fn causal_high_vol_routing_gate_routes_only_volatile_native_makers_at_30bps() {
         "crossing >= 30 bps causal high-vol gate must raise pattern_changed"
     );
     let gated_pool = g.smart_route_target_pool(t_hi + 1_000);
-    assert_eq!(
-        gated_pool,
-        vec![
-            "elevated_vol_breakout_maker",
-            "elevated_mid_surge_5m_maker",
-            "mined_panic_flight_winner_g1_1",
-        ]
-    );
-    assert_eq!(g.effective_same_direction_cap("BTC", 2), 1);
+    assert!(gated_pool.contains(&"elevated_vol_breakout_maker"));
+    assert!(gated_pool.contains(&"elevated_mid_surge_5m_maker"));
+    assert!(gated_pool.contains(&"volatile_shock_fade_5m_maker"));
+    assert!(gated_pool.contains(&"btc_lead_alt_catchup_5m_taker"));
+    assert!(gated_pool.contains(&"eth_major_lag_5m_maker"));
+    assert!(!gated_pool.contains(&"late_lockin_5m_taker"));
+    assert!(!gated_pool.contains(&"sol_xrp_late_confirm_taker"));
+    assert!(!gated_pool.contains(&"mined_panic_flight_winner_g1_1"));
+    assert_eq!(g.effective_same_direction_cap("BTC", 4), 2);
+    assert_eq!(g.effective_same_direction_cap("BTC", 2), 2);
 
     // 3. Once the 180s window ages past the 60000/60060 prints and vol cools,
     //    the gate releases cleanly and restores calm strategies.
@@ -1785,14 +1776,16 @@ fn causal_high_vol_routing_gate_routes_only_volatile_native_makers_at_30bps() {
         "cooling < 24 bps must raise pattern_changed to restore calm pool"
     );
     let restored_pool = g.smart_route_target_pool(t_cool + 1_000);
-    assert!(restored_pool.contains(&"early_impulse_5m_taker"));
-    assert!(restored_pool.contains(&"thin_book_spread_5m_maker"));
-    assert!(restored_pool.contains(&"mid_band_impulse_5m_taker"));
+    assert!(!restored_pool.contains(&"early_impulse_5m_taker"));
+    assert!(!restored_pool.contains(&"thin_book_spread_5m_maker"));
+    assert!(restored_pool.contains(&"sol_xrp_late_confirm_taker"));
+    assert!(restored_pool.contains(&"kline_structure_edge_5m_maker"));
 }
 
 #[test]
 fn per_asset_isolation_prevents_altcoin_high_vol_or_chop_from_halting_calm_btc() {
     let mut g = SpotPanicGuard::default();
+    g.set_soft_entry_filters_enabled(true);
     let t0 = 1_700_000_100_000i64;
     // BTC drifts calmly (+12 bps monotonic TrendClean, Active vol);
     // DOGE whipsaws wildly (+40 bps / -40 bps -> HighVol + ChopWhipsaw).
@@ -1815,7 +1808,7 @@ fn per_asset_isolation_prevents_altcoin_high_vol_or_chop_from_halting_calm_btc()
     assert_eq!(g.asset_regime("DOGE").0, AssetSpotRegime::ChopWhipsaw);
     assert_eq!(g.asset_regime("DOGE").1, AssetVolTier::HighVol);
 
-    // Calm BTC still admits btc_vol_breakout on Range/TrendUp books with cap=2!
+    // Calm BTC still admits btc_vol_breakout on Range/TrendUp books with cap up to base!
     assert!(
         g.blocks_smart_route_v3_admission(
             "BTC",
@@ -1824,25 +1817,28 @@ fn per_asset_isolation_prevents_altcoin_high_vol_or_chop_from_halting_calm_btc()
         )
         .is_none()
     );
+    assert_eq!(g.effective_same_direction_cap("BTC", 4), 4);
     assert_eq!(g.effective_same_direction_cap("BTC", 2), 2);
+    assert_eq!(g.effective_same_direction_cap("BTC", 10), 10);
 
-    // Volatile/choppy DOGE hard-blocks btc_vol_breakout and caps same_dir to 1!
-    assert!(
-        g.blocks_smart_route_v3_admission(
-            "DOGE",
-            "btc_vol_breakout_5m_taker",
-            Some(strategy_logic::market_regime::Regime::Range),
-        )
-        .is_some()
+    // Calm BTC keeps full base_cap while choppy/high-vol DOGE clamps to cap=1,
+    // matching LiquidityStress/Shock defensive isolation.
+    assert_eq!(g.effective_same_direction_cap("DOGE", 4), 1);
+    assert_eq!(g.effective_same_direction_cap("DOGE", 10), 1);
+    assert_eq!(crate::position::DEFAULT_MAX_SAME_DIRECTION_PER_ROUND, 2);
+    assert_eq!(AssetSpotRegime::TrendClean.same_direction_round_cap(), 2);
+    assert_eq!(AssetSpotRegime::CalmRange.same_direction_round_cap(), 2);
+    assert_eq!(AssetSpotRegime::VolExpansion.same_direction_round_cap(), 2);
+    assert_eq!(AssetSpotRegime::ChopWhipsaw.same_direction_round_cap(), 1);
+    assert_eq!(
+        AssetSpotRegime::LiquidityStress.same_direction_round_cap(),
+        1
     );
-    assert_eq!(g.effective_same_direction_cap("DOGE", 2), 1);
-
-    // Even on calm BTC, a Volatile token book hard-blocks btc_vol_breakout!
     assert!(
         g.blocks_smart_route_v3_admission(
             "BTC",
             "btc_vol_breakout_5m_taker",
-            Some(strategy_logic::market_regime::Regime::Volatile),
+            Some(strategy_logic::market_regime::Regime::TrendDown),
         )
         .unwrap()
         .contains("smart_route_token_regime")
@@ -1853,4 +1849,141 @@ fn per_asset_isolation_prevents_altcoin_high_vol_or_chop_from_halting_calm_btc()
     assert_eq!(snaps.len(), 2);
     assert_eq!(snaps[0].asset, "BTC");
     assert_eq!(snaps[1].asset, "DOGE");
+}
+
+#[test]
+fn resolved_tail_and_expiring_tokens_do_not_drop_confidence_to_unsure() {
+    let mut g = SpotPanicGuard::default();
+    let t0 = 1_700_000_000_000i64;
+    let tail_toks = ["tok-tail-lo", "tok-tail-hi"];
+    for tok in tail_toks {
+        g.on_book_bids(tok, &[(dec!(0.50), dec!(300))], t0);
+    }
+    let exp_tok = "tok-expiring";
+    g.register_token_expiry(exp_tok, t0 + 40_000);
+    g.on_book_bids(exp_tok, &[(dec!(0.50), dec!(300))], t0);
+
+    let t1 = t0 + 25_000;
+    g.on_spot("BTC", dec!(60000), t1);
+    for tok in tail_toks {
+        g.on_book_bids(tok, &[(dec!(0.50), dec!(300))], t1);
+    }
+    g.on_book_bids(exp_tok, &[(dec!(0.50), dec!(300))], t1);
+
+    // Losing tail drops to 0.03 and empties; winning tail rises to 0.97 and empties;
+    // expiring token enters the pre-settlement expiry window and drains.
+    g.on_book_bids("tok-tail-lo", &[(dec!(0.03), dec!(20))], t1 + 500);
+    g.on_book_bids("tok-tail-lo", &[], t1 + 600);
+    g.on_book_bids("tok-tail-hi", &[(dec!(0.97), dec!(20))], t1 + 500);
+    g.on_book_bids("tok-expiring", &[(dec!(0.48), dec!(20))], t1 + 500);
+
+    // Mild 0.8% 1m move alone would drop Normal confidence 95 - 12 = 83 (>= 60),
+    // whereas falsely counting the 2 tail + 1 expiring drains (-30) would trip Unsure (53 < 60).
+    g.on_spot("BTC", dec!(59520), t1 + 1_000);
+    g.tick(t1 + 1_500);
+    assert_eq!(g.level(), SpotPanicLevel::Normal);
+    assert!(g.confidence_index(t1 + 1_500) >= 60);
+
+    // Also verify an expiring mid-band token drained earlier is excluded from confidence penalty.
+    let mut g2 = SpotPanicGuard::default();
+    let mid_exp = ["tok-mexp-1", "tok-mexp-2"];
+    for tok in mid_exp {
+        g2.on_book_bids(tok, &[(dec!(0.50), dec!(300))], t0);
+    }
+    g2.on_spot("BTC", dec!(60000), t1);
+    for tok in mid_exp {
+        g2.on_book_bids(tok, &[(dec!(0.50), dec!(300))], t1);
+        g2.on_book_bids(tok, &[(dec!(0.48), dec!(20))], t1 + 500);
+        g2.register_token_expiry(tok, t1 + 20_000);
+    }
+    g2.on_spot("BTC", dec!(59640), t1 + 1_000);
+    g2.tick(t1 + 1_500);
+    assert_eq!(g2.level(), SpotPanicLevel::Normal);
+    assert!(g2.confidence_index(t1 + 1_500) >= 60);
+}
+
+#[test]
+fn v3_admission_prunes_xrp_and_quarantines_non_btc_in_volatile_books() {
+    let mut g = SpotPanicGuard::default();
+    g.set_soft_entry_filters_enabled(true);
+    assert!(
+        g.blocks_smart_route_v3_admission(
+            "XRP",
+            "btc_vol_breakout_5m_taker",
+            Some(strategy_logic::market_regime::Regime::Range),
+        )
+        .is_some(),
+        "XRP must be pruned when legacy soft entry filters are enabled"
+    );
+    for asset in ["ETH", "SOL", "DOGE", "HYPE", "BNB"] {
+        assert!(
+            g.blocks_smart_route_v3_admission(
+                asset,
+                "btc_vol_breakout_5m_taker",
+                Some(strategy_logic::market_regime::Regime::Volatile),
+            )
+            .is_some(),
+            "non-BTC asset {asset} must be quarantined in Volatile token books"
+        );
+    }
+    assert!(
+        g.blocks_smart_route_v3_admission(
+            "BTC",
+            "btc_vol_breakout_5m_taker",
+            Some(strategy_logic::market_regime::Regime::Volatile),
+        )
+        .is_none(),
+        "BTC remains admitted in Volatile token books for volatile specialists"
+    );
+}
+
+#[test]
+fn thin_pipeline_default_bypasses_soft_filters_while_enforcing_hard_safety() {
+    let g = SpotPanicGuard::default();
+    assert!(
+        !g.soft_entry_filters_enabled(),
+        "two-layer thin pipeline must default soft_entry_filters_enabled to false"
+    );
+    // Normal/Range entries (including XRP and TrendDown books) pass kernel admission
+    // so strategies own entry selectivity without duplicate soft-alpha vetoes.
+    assert!(
+        g.blocks_smart_route_v3_admission(
+            "XRP",
+            "mid_band_impulse_5m_taker",
+            Some(strategy_logic::market_regime::Regime::Range),
+        )
+        .is_none()
+    );
+    assert!(
+        g.blocks_smart_route_v3_admission(
+            "BTC",
+            "mid_band_impulse_5m_taker",
+            Some(strategy_logic::market_regime::Regime::TrendDown),
+        )
+        .is_none()
+    );
+    // Hard safety: Volatile token book whipsaw still halts non-contrarian directional entries,
+    // while contrarian fade strategies remain exempt.
+    assert!(
+        g.blocks_smart_route_v3_admission(
+            "BTC",
+            "mid_band_impulse_5m_taker",
+            Some(strategy_logic::market_regime::Regime::Volatile),
+        )
+        .is_some_and(|r| r.contains("smart_route_volatile_book_halt"))
+    );
+    assert!(
+        g.blocks_smart_route_v3_admission(
+            "BTC",
+            "volatile_shock_fade_5m_maker",
+            Some(strategy_logic::market_regime::Regime::Volatile),
+        )
+        .is_none()
+    );
+    // Env opt-in re-enables legacy soft entry filters cleanly.
+    let g_env = SpotPanicGuard::from_env_lookup(|k| match k {
+        "BK_SMART_ROUTE_SOFT_FILTERS" => Some("1".into()),
+        _ => None,
+    });
+    assert!(g_env.soft_entry_filters_enabled());
 }

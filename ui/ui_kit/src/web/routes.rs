@@ -299,6 +299,14 @@ impl WebServer {
                 // writes later, and the audited reply names each old→new.
                 self.proxy_backtest_body("risk.setExit", &req.body)
             }
+            ("POST", "/api/risk/set-profile") => {
+                // Atomic single-RPC risk profile update (systemic + exit + policy).
+                self.proxy_backtest_body("risk.setProfile", &req.body)
+            }
+            ("POST", "/api/risk/set-sdare") => {
+                // Per-account SDARE adaptive risk control mode & threshold update.
+                self.proxy_backtest_body("risk.setSdare", &req.body)
+            }
             ("GET", "/api/risk-trading-windows") => {
                 let mut params = serde_json::Map::new();
                 if let Some((_, query)) = req.target.split_once('?') {
@@ -461,19 +469,24 @@ impl WebServer {
                 self.proxy_backtest_body("market.plugin.set", &req.body)
             }
             ("GET", "/api/market-credentials") => {
-                // 行情插件凭据读数：每插件所需 env 变量名 + 下一会话解析
-                // 到没有（ready），值永不过线（`market.credentials.status`，
-                // 只读）。The wire shape is the kernel's own.
-                self.proxy_read("market.credentials.status", serde_json::json!({}))
+                // 行情插件凭据读数：支持可选 `?accountId=` 查询单账户独立凭据状态，
+                // 值永不过线（`market.credentials.status`，只读）。
+                let mut params = serde_json::Map::new();
+                if let Some(id) = req
+                    .query_param("accountId")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    params.insert("accountId".to_string(), serde_json::json!(id));
+                }
+                self.proxy_read(
+                    "market.credentials.status",
+                    serde_json::Value::Object(params),
+                )
             }
             ("POST", "/api/market-credentials/set") => {
-                // 凭据写路径（next_session）—— the body IS the
-                // `market.credentials.set` params object
-                // (`{plugin, vars?, reset?, reason?}`), forwarded verbatim.
-                // The kernel refuses an unregistered plugin / a name outside
-                // the requirement table plan-first and writes the durable
-                // cell; the executor reads its environment once at boot, so
-                // the running session never moves.
+                // 凭据写路径：支持 `{plugin, accountId?, vars?, reset?, reason?}`，
+                // 按账户加密落盘并实时热重载该账户执行器。
                 self.proxy_backtest_body("market.credentials.set", &req.body)
             }
             ("POST", "/api/extension/set") => {

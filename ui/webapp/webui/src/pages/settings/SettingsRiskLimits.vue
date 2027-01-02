@@ -51,6 +51,7 @@ defineExpose({
   buildExitPatch,
   buildResetSystemicPatch,
   currentSizePct,
+  currentEffectiveProfile,
   loadRisk,
   riskSaving,
 })
@@ -76,6 +77,7 @@ interface RiskRowDef {
   label: string
   unit: string
   int: boolean
+  min?: number
   max?: number
   hint?: string
   bound: () => RiskBound | undefined
@@ -111,8 +113,9 @@ const ROW_DEFS: RiskRowDef[] = [
     field: 'minShares',
     label: '单笔最小份额',
     unit: '股',
-    int: false,
-    hint: '0 = 仅按场地门槛',
+    int: true,
+    min: 5,
+    hint: 'Polymarket 最小 5 股',
     bound: () => riskDoc.value?.minShares !== undefined
       ? { value: String(riskDoc.value.minShares), source: Number(riskDoc.value.minShares) > 0 ? 'flag' : 'default' }
       : undefined,
@@ -127,11 +130,42 @@ const ROW_DEFS: RiskRowDef[] = [
       ? { value: String(riskDoc.value.maxShares), source: Number(riskDoc.value.maxShares) > 0 ? 'flag' : 'default' }
       : undefined,
   },
+  {
+    field: 'makerEntryStaleTtlSec',
+    label: 'Maker 挂单超时撤单',
+    unit: '秒',
+    int: true,
+    max: 600,
+    hint: '0 = 关闭（只撤不追 Taker）',
+    bound: () => riskDoc.value?.makerEntryStaleTtlSec !== undefined
+      ? { value: String(riskDoc.value.makerEntryStaleTtlSec), source: riskDoc.value.makerEntryStaleTtlSec > 0 ? 'sqlite' : 'default' }
+      : undefined,
+  },
 ]
 
-const ADVANCED_LIMIT_FIELDS = ['maxSingleLossUsd', 'maxPositionSize', 'minShares', 'maxShares'] as const
+const ADVANCED_LIMIT_FIELDS = ['maxSingleLossUsd', 'maxPositionSize', 'minShares', 'maxShares', 'makerEntryStaleTtlSec'] as const
 
 const editBufs = ref<Record<string, string>>({})
+const editBulkheadEnabled = ref(false)
+
+function currentEffectiveProfile() {
+  return riskDoc.value?.effectiveProfile ?? null
+}
+
+const effectiveProfile = computed(() => riskDoc.value?.effectiveProfile ?? null)
+
+function sourceLabel(src: string | undefined): string {
+  if (src === 'sqlite') return '账户配置'
+  if (src === 'flag') return '启动覆写'
+  if (src === 'env') return '环境变量'
+  return '出厂默认'
+}
+
+function capDisplay(val: string | undefined): string {
+  const n = finiteNumber(val)
+  if (n === null || n <= 0) return '不限'
+  return `$${n}`
+}
 
 function syncBuffers(d: RiskLimitsDoc): void {
   const next: Record<string, string> = {}
@@ -139,6 +173,7 @@ function syncBuffers(d: RiskLimitsDoc): void {
   for (const r of ROW_DEFS) next[r.field] = r.bound()?.value ?? ''
   syncExitBuffers(d.exit, next)
   editBufs.value = next
+  editBulkheadEnabled.value = d.effectiveProfile?.bulkhead.enabled === true
 }
 
 function setEditBuf(key: string, value: string): void {
@@ -160,7 +195,11 @@ const liveBudgetPreview = computed<string>(() => {
   if (bal === null || bal <= 0) return `占可用余额 ${pct}%`
   let est = (bal * pct) / 100
   const minUsd = finiteNumber(props.minBudgetUsd)
-  const maxUsd = finiteNumber(editBufs.value['maxOrderNotionalUsd'])
+  const localMaxRaw = (editBufs.value['maxOrderNotionalUsd'] ?? '').trim()
+  const docMaxRaw = (riskDoc.value?.account.limits.maxOrderNotionalUsd.value ?? '').trim()
+  const maxUsd = localMaxRaw !== docMaxRaw
+    ? finiteNumber(localMaxRaw)
+    : finiteNumber(effectiveProfile.value?.perOrderCapUsd.value ?? localMaxRaw)
   if (minUsd !== null && minUsd > 0 && est < minUsd) est = minUsd
   if (maxUsd !== null && maxUsd > 0 && est > maxUsd) est = maxUsd
   if (riskDoc.value?.exit.hedgeExitEnabled === true) {
@@ -174,18 +213,27 @@ const liveBudgetPreview = computed<string>(() => {
 })
 
 /** 只发改动过的字段；空串 = 保持不变。maxShares 允许 0（不限）。 */
-function buildPatch(): Record<string, string | number> | string {
-  const patch: Record<string, string | number> = {}
+function buildPatch(): Record<string, string | number | boolean> | string {
+  const patch: Record<string, string | number | boolean> = {}
   for (const r of ROW_DEFS) {
     const raw = (editBufs.value[r.field] ?? '').trim()
     if (raw === '') continue
     const cur = r.bound()?.value ?? '0'
     if (raw === cur) continue
     const n = Number(raw)
-    if (!Number.isFinite(n) || n < 0) return `${r.label}：必须是 ≥ 0 的数字（0 = 关闭/不限）`
+    const minVal = r.min ?? 0
+    if (!Number.isFinite(n) || n < minVal) {
+      return minVal > 0
+        ? `${r.label}：必须是 ≥ ${minVal} 的数字`
+        : `${r.label}：必须是 ≥ 0 的数字（0 = 关闭/不限）`
+    }
     if (r.max !== undefined && n > r.max) return `${r.label}：不能超过 ${r.max}`
     if (r.int && !Number.isInteger(n)) return `${r.label}：必须是整数`
-    patch[r.field] = r.field === 'maxPositions' ? n : raw
+    patch[r.field] = (r.field === 'maxPositions' || r.field === 'makerEntryStaleTtlSec') ? n : raw
+  }
+  const origBh = riskDoc.value?.effectiveProfile?.bulkhead.enabled
+  if (origBh !== undefined && editBulkheadEnabled.value !== origBh) {
+    patch.bulkheadEnabled = editBulkheadEnabled.value
   }
   return patch
 }
@@ -240,6 +288,11 @@ function setMakerFirst(on: boolean): void {
 }
 const makerFirstSupported = computed(() => riskDoc.value?.exit.strategyExitMakerFirst !== undefined)
 
+const sdareTakeoverActive = computed(
+  () =>
+    riskDoc.value?.sdare?.control_mode === 'active' &&
+    riskDoc.value?.sdare?.governing_routine_exits === true,
+)
 const hedgeExitSupported = computed(() => riskDoc.value?.exit.hedgeExitEnabled !== undefined)
 const hedgeExitEnabled = computed(() => riskDoc.value?.exit.hedgeExitEnabled === true)
 const hedgeExitBusy = ref(false)
@@ -314,19 +367,71 @@ onMounted(() => void loadRisk())
     </AlertBanner>
 
     <template v-else>
+      <!-- 单真源生效风控摘要：与内核下单管线读取同一份 EffectiveRiskProfile -->
+      <AlertBanner
+        v-if="effectiveProfile && effectiveProfile.cliOverrides.length > 0"
+        class="mt-3"
+        tone="warn"
+      >
+        检测到启动参数 / 环境变量覆写（优先于面板设置）：
+        <span class="num font-medium">{{ effectiveProfile.cliOverrides.join(' · ') }}</span>
+      </AlertBanner>
+
+      <div
+        v-if="effectiveProfile"
+        class="mt-3 rounded-lg border border-line bg-panel-2/40 px-3 py-2 text-[11px]"
+        data-effective-profile
+      >
+        <div class="mb-1.5 flex items-center justify-between">
+          <span class="label-micro">当前生效风控真相（账户 {{ effectiveProfile.accountId }}）</span>
+          <span class="text-[10px] text-faint-fg">值 · 来源</span>
+        </div>
+        <div class="grid gap-x-4 gap-y-1 sm:grid-cols-2 lg:grid-cols-3">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-faint-fg">单笔实际封顶</span>
+            <span class="num text-fg">{{ capDisplay(effectiveProfile.perOrderCapUsd.value) }} <span class="text-[10px] text-faint-fg">· {{ sourceLabel(effectiveProfile.perOrderCapUsd.source) }}</span></span>
+          </div>
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-faint-fg">总并发 / 单币种 / 同向</span>
+            <span class="num text-fg">{{ effectiveProfile.maxPositions.value === '0' ? '不限' : effectiveProfile.maxPositions.value }} / {{ effectiveProfile.maxPositionsPerAsset.value }} / {{ effectiveProfile.maxSameDirectionPerRound.value === '0' ? '不限' : effectiveProfile.maxSameDirectionPerRound.value }}</span>
+          </div>
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-faint-fg">日亏上限</span>
+            <span class="num text-fg">{{ capDisplay(effectiveProfile.maxDailyLossUsd.value) }} <span class="text-[10px] text-faint-fg">· {{ sourceLabel(effectiveProfile.maxDailyLossUsd.source) }}</span></span>
+          </div>
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-faint-fg">资金隔舱（Bulkhead）</span>
+            <span class="num text-fg">{{ effectiveProfile.bulkhead.enabled ? '已开启' : '未开启' }}</span>
+          </div>
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-faint-fg">策略级连亏默认</span>
+            <span class="num text-fg">{{ effectiveProfile.strategyMaxConsecutiveLosses.value }} 次</span>
+          </div>
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-faint-fg">账户级连亏熔断</span>
+            <span class="num text-fg">{{ effectiveProfile.accountMaxConsecutiveLosses.value === '0' ? '关闭' : `${effectiveProfile.accountMaxConsecutiveLosses.value} 次` }}</span>
+          </div>
+        </div>
+        <p v-if="effectiveProfile.perOrderCapUsd.note" class="mt-1.5 text-[10.5px] text-warn">
+          {{ effectiveProfile.perOrderCapUsd.note }}
+        </p>
+      </div>
+
       <!-- 顶部快捷开关：用对冲来止损（智能合成对冲离场） -->
       <div
         class="mt-3 flex flex-col items-stretch gap-2.5 rounded-lg border px-3 py-2.5 transition-colors sm:flex-row sm:items-center sm:justify-between"
-        :class="hedgeExitEnabled
-          ? 'border-up/40 bg-up/10'
-          : 'border-line bg-panel-2/40'"
+        :class="[
+          hedgeExitEnabled ? 'border-up/40 bg-up/10' : 'border-line bg-panel-2/40',
+          sdareTakeoverActive ? 'opacity-60' : '',
+        ]"
         data-hedge-exit-bar
       >
         <div class="min-w-0 sm:flex-1">
           <div class="flex flex-wrap items-center gap-2">
             <Shield class="size-3.5 shrink-0" :class="hedgeExitEnabled ? 'text-up' : 'text-faint-fg'" />
             <span class="text-[12.5px] font-semibold text-fg">用对冲来止损</span>
-            <Badge :variant="hedgeExitEnabled ? 'up' : 'default'" dot>
+            <Badge v-if="sdareTakeoverActive" variant="gold" dot>已由智能风险接管</Badge>
+            <Badge v-else :variant="hedgeExitEnabled ? 'up' : 'default'" dot>
               {{ hedgeExitSupported ? (hedgeExitEnabled ? '已开启' : '未开启') : '内核不支持' }}
             </Badge>
           </div>
@@ -338,12 +443,12 @@ onMounted(() => void loadRisk())
           :variant="hedgeExitEnabled ? 'up' : 'outline'"
           size="sm"
           class="w-full shrink-0 justify-center sm:w-auto"
-          :disabled="!hedgeExitSupported || hedgeExitBusy || riskSaving || riskBusy"
+          :disabled="sdareTakeoverActive || !hedgeExitSupported || hedgeExitBusy || riskSaving || riskBusy"
           data-hedge-exit-toggle
           @click="toggleHedgeExit"
         >
           <Shield class="size-3.5" />
-          {{ hedgeExitBusy ? '切换中…' : (hedgeExitEnabled ? '用对冲来止损：已开' : '用对冲来止损') }}
+          {{ sdareTakeoverActive ? '已由智能风险接管' : hedgeExitBusy ? '切换中…' : (hedgeExitEnabled ? '用对冲来止损：已开' : '用对冲来止损') }}
         </Button>
       </div>
 
@@ -456,7 +561,7 @@ onMounted(() => void loadRisk())
           <div class="flex flex-wrap items-center justify-between gap-2 border-t border-line py-1.5 text-[12px]">
             <div>
               <span class="text-fg">连亏保护</span>
-              <span class="ml-1.5 text-[10.5px] text-faint-fg">0 = 关闭（重启后生效）</span>
+              <span class="ml-1.5 text-[10.5px] text-faint-fg">0 = 关闭（立即生效）</span>
             </div>
             <span class="flex items-center gap-1.5">
               <span class="text-[11px] text-faint-fg">连亏</span>
@@ -483,67 +588,11 @@ onMounted(() => void loadRisk())
             </span>
           </div>
 
+          <!-- P0/P1 硬止损地板：始终由安全底座强制执行，不被智能风险锁定 -->
           <div class="flex items-center justify-between gap-3 border-t border-line py-1.5 text-[12px]">
             <div>
-              <span class="text-fg">止损</span>
-              <span class="ml-1.5 text-[10.5px] text-faint-fg">当前 {{ exitPctText(riskDoc.exit.stopLossPct) }}</span>
-            </div>
-            <span class="flex items-center gap-1.5">
-              <Input
-                v-model="editBufs['stopLossPct']"
-                class="num h-7 w-24 text-right text-[12px]"
-                type="text"
-                min="0"
-                step="any"
-                aria-label="止损"
-              />
-              <span class="w-8 text-[11px] text-faint-fg">%</span>
-            </span>
-          </div>
-
-          <div class="flex items-center justify-between gap-3 border-t border-line py-1.5 text-[12px]">
-            <div>
-              <span class="text-fg">止盈</span>
-              <span class="ml-1.5 text-[10.5px] text-faint-fg">当前 {{ exitPctText(riskDoc.exit.takeProfitPct) }}</span>
-            </div>
-            <span class="flex items-center gap-1.5">
-              <Input
-                v-model="editBufs['takeProfitPct']"
-                class="num h-7 w-24 text-right text-[12px]"
-                type="text"
-                min="0"
-                step="any"
-                aria-label="止盈"
-              />
-              <span class="w-8 text-[11px] text-faint-fg">%</span>
-            </span>
-          </div>
-
-          <div class="flex items-center justify-between gap-3 border-t border-line py-1.5 text-[12px]">
-            <div>
-              <span class="text-fg">天花板止盈价</span>
-              <span class="ml-1.5 text-[10.5px] text-faint-fg">当前 {{ exitPriceText(riskDoc.exit.ceilingTpPrice) }}（0 = 关闭）</span>
-            </div>
-            <span class="flex items-center gap-1.5">
-              <Input
-                v-model="editBufs['ceilingTpPrice']"
-                class="num h-7 w-24 text-right text-[12px]"
-                type="text"
-                min="0"
-                max="1"
-                step="any"
-                :disabled="!ceilingTpSupported"
-                placeholder="0.98"
-                aria-label="天花板止盈价"
-              />
-              <span class="w-8 text-[11px] text-faint-fg">USD</span>
-            </span>
-          </div>
-
-          <div class="flex items-center justify-between gap-3 border-t border-line py-1.5 text-[12px]">
-            <div>
-              <span class="text-fg">地板止损价</span>
-              <span class="ml-1.5 text-[10.5px] text-faint-fg">当前 {{ exitPriceText(riskDoc.exit.floorStopPrice) }}（0 = 关闭）</span>
+              <span class="text-fg">硬止损地板价（P0/P1 硬风控）</span>
+              <span class="ml-1.5 text-[10.5px] text-faint-fg">当前 {{ exitPriceText(riskDoc.exit.floorStopPrice) }}（0 = 关闭；始终可编辑）</span>
             </div>
             <span class="flex items-center gap-1.5">
               <Input
@@ -561,25 +610,93 @@ onMounted(() => void loadRisk())
             </span>
           </div>
 
-          <div class="flex items-center justify-between gap-3 border-t border-line py-1.5 text-[12px]">
-            <div>
-              <span class="text-fg">持仓保本触发浮盈</span>
-              <span class="ml-1.5 text-[10.5px] text-faint-fg">当前 {{ exitPctText(riskDoc.exit.holderBreakevenTriggerPct) }}（0 = 关闭）</span>
-            </div>
-            <span class="flex items-center gap-1.5">
-              <Input
-                v-model="editBufs['holderBreakevenTriggerPct']"
-                class="num h-7 w-24 text-right text-[12px]"
-                type="text"
-                min="0"
-                step="any"
-                :disabled="!holderBreakevenSupported"
-                placeholder="18"
-                aria-label="持仓保本触发浮盈"
-              />
-              <span class="w-8 text-[11px] text-faint-fg">%</span>
-            </span>
+          <!-- 常规止盈止损区：SDARE Active 接管期间锁定只读，避免双卖冲突 -->
+          <div
+            v-if="sdareTakeoverActive"
+            class="mt-2 rounded-md border border-primary/40 bg-primary/10 px-2.5 py-1.5 text-[11px] text-fg"
+            data-sdare-takeover-lock-banner
+          >
+            已由智能风险接管：以下常规止盈/止损/天花板/保本参数当前已锁定只读，退出由 SDARE 单一仲裁器执行；上方日亏熔断、连亏保护与硬止损地板仍保持可编辑。
           </div>
+
+          <fieldset :disabled="sdareTakeoverActive" :class="sdareTakeoverActive ? 'opacity-60' : ''">
+            <div class="flex items-center justify-between gap-3 border-t border-line py-1.5 text-[12px]">
+              <div>
+                <span class="text-fg">止损</span>
+                <span class="ml-1.5 text-[10.5px] text-faint-fg">当前 {{ exitPctText(riskDoc.exit.stopLossPct) }}</span>
+              </div>
+              <span class="flex items-center gap-1.5">
+                <Input
+                  v-model="editBufs['stopLossPct']"
+                  class="num h-7 w-24 text-right text-[12px]"
+                  type="text"
+                  min="0"
+                  step="any"
+                  aria-label="止损"
+                />
+                <span class="w-8 text-[11px] text-faint-fg">%</span>
+              </span>
+            </div>
+
+            <div class="flex items-center justify-between gap-3 border-t border-line py-1.5 text-[12px]">
+              <div>
+                <span class="text-fg">止盈</span>
+                <span class="ml-1.5 text-[10.5px] text-faint-fg">当前 {{ exitPctText(riskDoc.exit.takeProfitPct) }}</span>
+              </div>
+              <span class="flex items-center gap-1.5">
+                <Input
+                  v-model="editBufs['takeProfitPct']"
+                  class="num h-7 w-24 text-right text-[12px]"
+                  type="text"
+                  min="0"
+                  step="any"
+                  aria-label="止盈"
+                />
+                <span class="w-8 text-[11px] text-faint-fg">%</span>
+              </span>
+            </div>
+
+            <div class="flex items-center justify-between gap-3 border-t border-line py-1.5 text-[12px]">
+              <div>
+                <span class="text-fg">天花板止盈价</span>
+                <span class="ml-1.5 text-[10.5px] text-faint-fg">当前 {{ exitPriceText(riskDoc.exit.ceilingTpPrice) }}（0 = 关闭）</span>
+              </div>
+              <span class="flex items-center gap-1.5">
+                <Input
+                  v-model="editBufs['ceilingTpPrice']"
+                  class="num h-7 w-24 text-right text-[12px]"
+                  type="text"
+                  min="0"
+                  max="1"
+                  step="any"
+                  :disabled="sdareTakeoverActive || !ceilingTpSupported"
+                  placeholder="0.98"
+                  aria-label="天花板止盈价"
+                />
+                <span class="w-8 text-[11px] text-faint-fg">USD</span>
+              </span>
+            </div>
+
+            <div class="flex items-center justify-between gap-3 border-t border-line py-1.5 text-[12px]">
+              <div>
+                <span class="text-fg">持仓保本触发浮盈</span>
+                <span class="ml-1.5 text-[10.5px] text-faint-fg">当前 {{ exitPctText(riskDoc.exit.holderBreakevenTriggerPct) }}（0 = 关闭）</span>
+              </div>
+              <span class="flex items-center gap-1.5">
+                <Input
+                  v-model="editBufs['holderBreakevenTriggerPct']"
+                  class="num h-7 w-24 text-right text-[12px]"
+                  type="text"
+                  min="0"
+                  step="any"
+                  :disabled="sdareTakeoverActive || !holderBreakevenSupported"
+                  placeholder="18"
+                  aria-label="持仓保本触发浮盈"
+                />
+                <span class="w-8 text-[11px] text-faint-fg">%</span>
+              </span>
+            </div>
+          </fieldset>
         </div>
       </div>
 
@@ -648,12 +765,12 @@ onMounted(() => void loadRisk())
                   <span class="w-8 text-[10.5px] text-faint-fg">秒</span>
                 </span>
               </div>
-              <div class="flex items-center justify-between gap-3 border-t border-line py-1.5 text-[12px]">
-                <span class="text-faint-fg">移动止盈<span class="ml-1 text-[10.5px]">浮盈回吐即锁利离场</span></span>
+              <div class="flex items-center justify-between gap-3 border-t border-line py-1.5 text-[12px]" :class="sdareTakeoverActive ? 'opacity-60' : ''">
+                <span class="text-faint-fg">移动止盈<span class="ml-1 text-[10.5px]">{{ sdareTakeoverActive ? '已由智能风险接管' : '浮盈回吐即锁利离场' }}</span></span>
                 <span class="flex items-center gap-2">
                   <Switch
                     :model-value="trailingOn()"
-                    :disabled="!trailingSupported"
+                    :disabled="sdareTakeoverActive || !trailingSupported"
                     aria-label="移动止盈"
                     @update:model-value="setTrailing"
                   />
@@ -661,11 +778,23 @@ onMounted(() => void loadRisk())
                 </span>
               </div>
               <div class="flex items-center justify-between gap-3 border-t border-line py-1.5 text-[12px]">
-                <span class="text-faint-fg">策略出场 maker-first<span class="ml-1 text-[10.5px]">止盈优先挂单，止损不转挂单</span></span>
+                <span class="text-faint-fg">多模态资金隔舱（Bulkhead）<span class="ml-1 text-[10.5px]">开启后按方向/做市/套利/对冲储备分仓隔离</span></span>
+                <span class="flex items-center gap-2">
+                  <Switch
+                    :model-value="editBulkheadEnabled"
+                    :disabled="!effectiveProfile"
+                    aria-label="多模态资金隔舱"
+                    @update:model-value="editBulkheadEnabled = $event"
+                  />
+                  <span class="w-8 text-[10.5px] text-faint-fg">{{ effectiveProfile ? (editBulkheadEnabled ? '开' : '关') : '—' }}</span>
+                </span>
+              </div>
+              <div class="flex items-center justify-between gap-3 border-t border-line py-1.5 text-[12px]" :class="sdareTakeoverActive ? 'opacity-60' : ''">
+                <span class="text-faint-fg">策略出场 maker-first<span class="ml-1 text-[10.5px]">{{ sdareTakeoverActive ? '已由智能风险接管' : '止盈优先挂单，止损不转挂单' }}</span></span>
                 <span class="flex items-center gap-2">
                   <Switch
                     :model-value="makerFirstOn()"
-                    :disabled="!makerFirstSupported"
+                    :disabled="sdareTakeoverActive || !makerFirstSupported"
                     aria-label="策略出场 maker-first"
                     @update:model-value="setMakerFirst"
                   />
@@ -675,11 +804,13 @@ onMounted(() => void loadRisk())
             </div>
           </div>
 
-          <SettingsExitConfigFields
-            :exit="riskDoc.exit"
-            :bufs="editBufs"
-            @update:field="setEditBuf"
-          />
+          <fieldset :disabled="sdareTakeoverActive" :class="sdareTakeoverActive ? 'opacity-60' : ''">
+            <SettingsExitConfigFields
+              :exit="riskDoc.exit"
+              :bufs="editBufs"
+              @update:field="setEditBuf"
+            />
+          </fieldset>
 
           <!-- 执行策略规则：保留在卡内，共用底部唯一保存按钮。 -->
           <slot name="rules" />

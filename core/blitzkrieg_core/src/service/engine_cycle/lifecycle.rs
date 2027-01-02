@@ -13,7 +13,9 @@ impl Core {
     /// pre-evolution behaviour (acceptance: "关闭进化时行为与改动前一致").
     pub(crate) fn rewire_hot_params(&mut self, now_ms: i64) {
         if let Some(e) = self.engine.as_mut() {
-            if self.shadow_evolution.is_enabled() {
+            if let Some(override_reg) = &self.hot_params_override {
+                e.set_hot_params(Some(std::sync::Arc::clone(override_reg)));
+            } else if self.shadow_evolution.is_enabled() {
                 // The whole host set, enabled or not: a declaration is read off the
                 // live instance (E2-c), and `register_strategies` removes the cell of
                 // anything ABSENT — so filtering by `enabled` here would delete a
@@ -263,6 +265,7 @@ impl Core {
         &mut self,
         registry: Option<std::sync::Arc<crate::registry::ParamRegistry>>,
     ) {
+        self.hot_params_override = registry.clone();
         if let Some(engine) = self.engine.as_mut() {
             engine.set_hot_params(registry);
         }
@@ -537,6 +540,8 @@ impl Core {
                 && (total_rejected > 0
                     || zero_active_cycles > 0
                     || (self.stats.books > 0 && eval_cycles >= 30 && raw_candidates == 0));
+            let alpha_rejects = serde_json::to_string(&af.alpha_reject_by_code).unwrap_or_default();
+            let risk_rejects = serde_json::to_string(&af.risk_reject_by_code).unwrap_or_default();
             if escalate_warn {
                 tracing::warn!(
                     target: "funnel",
@@ -558,6 +563,10 @@ impl Core {
                     rej_s1_preflight = af.rejected_stage1_preflight,
                     rej_s2_account = af.rejected_stage2_account_venue,
                     rej_s3_risk = af.rejected_stage3_risk_route,
+                    rej_s3_alpha = af.rejected_stage3_alpha_route,
+                    rej_s3_risk_engine = af.rejected_stage3_risk_engine,
+                    alpha_rejects = %alpha_rejects,
+                    risk_rejects = %risk_rejects,
                     rej_s4_liq = af.rejected_stage4_liquidity,
                     rej_s5_submit = af.rejected_stage5_submit,
                     entry_replayed = af.entry_replayed,
@@ -591,6 +600,10 @@ impl Core {
                     rej_s1_preflight = af.rejected_stage1_preflight,
                     rej_s2_account = af.rejected_stage2_account_venue,
                     rej_s3_risk = af.rejected_stage3_risk_route,
+                    rej_s3_alpha = af.rejected_stage3_alpha_route,
+                    rej_s3_risk_engine = af.rejected_stage3_risk_engine,
+                    alpha_rejects = %alpha_rejects,
+                    risk_rejects = %risk_rejects,
                     rej_s4_liq = af.rejected_stage4_liquidity,
                     rej_s5_submit = af.rejected_stage5_submit,
                     entry_replayed = af.entry_replayed,

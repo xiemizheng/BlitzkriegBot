@@ -312,11 +312,8 @@ fn ledger_equity(b: &BalanceBody) -> LedgerEquity {
 /// Build the credentialed client, or `None` when the environment carries no
 /// API key — the executor is then INERT (dry runs). Same contract as the
 /// sibling executors' `spawn_if_configured`.
-fn credentials_from_env() -> Option<Credentials> {
-    let api_key = std::env::var("POLYSIM_API_KEY").ok()?;
-    if api_key.is_empty() {
-        return None;
-    }
+fn credentials_from_config(config: &ExecutorConfig) -> Option<Credentials> {
+    let api_key = config.credential("POLYSIM_API_KEY")?;
     Some(Credentials { api_key })
 }
 
@@ -329,14 +326,15 @@ fn rest_config() -> RestConfig {
 }
 
 /// Spawn the executor. Inert (Ok(None)) without credentials; otherwise a
-/// background task runs until the process ends.
+/// background task runs until the process ends or `config.shutdown` is set.
 pub async fn spawn_if_configured(
     host: Arc<dyn MarketHost>,
-    _config: ExecutorConfig,
+    config: ExecutorConfig,
 ) -> CoreResult<Option<tokio::task::JoinHandle<()>>> {
-    let Some(credentials) = credentials_from_env() else {
+    let Some(credentials) = credentials_from_config(&config) else {
         return Ok(None);
     };
+    let shutdown = config.shutdown.clone();
     let client = Arc::new(
         PolySimRest::new(rest_config(), Some(credentials)).map_err(|e| {
             CoreError::new(
@@ -345,7 +343,7 @@ pub async fn spawn_if_configured(
             )
         })?,
     );
-    let handle = tokio::spawn(executor_loop(host, client));
+    let handle = tokio::spawn(executor_loop(host, client, shutdown));
     Ok(Some(handle))
 }
 
@@ -355,7 +353,7 @@ pub async fn spawn_if_configured(
 /// source). Not part of the public surface.
 #[doc(hidden)]
 pub fn executor_tests_only_spawn(host: Arc<dyn MarketHost>, client: Arc<PolySimRest>) {
-    tokio::spawn(executor_loop(host, client));
+    tokio::spawn(executor_loop(host, client, None));
 }
 
 /// One capability probe against the paths trading actually uses: balance
@@ -411,11 +409,17 @@ struct ExecutorShared {
     placements: std::collections::HashMap<String, Placement>,
 }
 
-pub(crate) async fn executor_loop(host: Arc<dyn MarketHost>, client: Arc<PolySimRest>) {
+pub(crate) async fn executor_loop(
+    host: Arc<dyn MarketHost>,
+    client: Arc<PolySimRest>,
+    shutdown: Option<Arc<std::sync::atomic::AtomicBool>>,
+) {
     let mut tick = interval(Duration::from_millis(EXECUTOR_TICK_MS));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut place_failures: u32 = 0;
     let shared = Arc::new(std::sync::Mutex::new(ExecutorShared::default()));
+    let balance_sync_inflight = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let self_check_inflight = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     // Seed the ledger from the venue so the reserve gate reflects real
     // money. #877: the seed is the venue's account EQUITY (cash + open
@@ -470,9 +474,16 @@ pub(crate) async fn executor_loop(host: Arc<dyn MarketHost>, client: Arc<PolySim
         Arc::clone(&host),
         Arc::clone(&client),
         Arc::clone(&shared),
+        shutdown.clone(),
     ));
 
     loop {
+        if shutdown
+            .as_ref()
+            .is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return;
+        }
         if let Some(wake) = host.wait_order_activity_for("polysimulator") {
             tokio::select! {
                 _ = wake => {}
@@ -539,8 +550,9 @@ pub(crate) async fn executor_loop(host: Arc<dyn MarketHost>, client: Arc<PolySim
                                     venue_fee_usd: None,
                                 })
                                 .await;
-                                // Immediately align local ledger cash to exchange truth after every buy/sell fill.
-                                sync_polysim_balance(&host, &client).await;
+                                // Align local ledger cash asynchronously so GET /v1/account/balance
+                                // never blocks subsequent orders or protective exits on the egress loop.
+                                spawn_balance_sync(&host, &client, &balance_sync_inflight);
                             } else {
                                 eprintln!(
                                     "polysimulator-extension: matched ack for {venue_id} missing/invalid makingAmount/takingAmount — deferring to filled_orders sweep without claiming dedup key"
@@ -577,8 +589,7 @@ pub(crate) async fn executor_loop(host: Arc<dyn MarketHost>, client: Arc<PolySim
                         host.report_error(e).await;
                         if place_failures >= PLACE_FAILURE_PROBE {
                             place_failures = 0;
-                            host.on_self_check("polysimulator", self_check(&client).await)
-                                .await;
+                            spawn_self_check(&host, &client, &self_check_inflight);
                         }
                     }
                 }
@@ -591,6 +602,7 @@ async fn reconcile_loop(
     host: Arc<dyn MarketHost>,
     client: Arc<PolySimRest>,
     shared: Arc<std::sync::Mutex<ExecutorShared>>,
+    shutdown: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) {
     let mut tick = interval(Duration::from_millis(EXECUTOR_TICK_MS));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -602,6 +614,12 @@ async fn reconcile_loop(
 
     loop {
         tick.tick().await;
+        if shutdown
+            .as_ref()
+            .is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return;
+        }
         since_sweep += 1;
         let has_active_placements = shared
             .lock()
@@ -688,6 +706,58 @@ async fn reconcile_loop(
             sync_polysim_balance(&host, &client).await;
         }
     }
+}
+
+struct InflightGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn try_claim_inflight(flag: &Arc<std::sync::atomic::AtomicBool>) -> Option<InflightGuard> {
+    flag.compare_exchange(
+        false,
+        true,
+        std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Acquire,
+    )
+    .ok()
+    .map(|_| InflightGuard(Arc::clone(flag)))
+}
+
+fn spawn_balance_sync(
+    host: &Arc<dyn MarketHost>,
+    client: &Arc<PolySimRest>,
+    inflight: &Arc<std::sync::atomic::AtomicBool>,
+) {
+    let Some(_guard) = try_claim_inflight(inflight) else {
+        return;
+    };
+    let host = Arc::clone(host);
+    let client = Arc::clone(client);
+    tokio::spawn(async move {
+        let _guard = _guard;
+        sync_polysim_balance(&host, &client).await;
+    });
+}
+
+fn spawn_self_check(
+    host: &Arc<dyn MarketHost>,
+    client: &Arc<PolySimRest>,
+    inflight: &Arc<std::sync::atomic::AtomicBool>,
+) {
+    let Some(_guard) = try_claim_inflight(inflight) else {
+        return;
+    };
+    let host = Arc::clone(host);
+    let client = Arc::clone(client);
+    tokio::spawn(async move {
+        let _guard = _guard;
+        let report = self_check(&client).await;
+        host.on_self_check("polysimulator", report).await;
+    });
 }
 
 async fn sync_polysim_balance(host: &Arc<dyn MarketHost>, client: &PolySimRest) {
@@ -794,21 +864,34 @@ fn execution_price_for(
     price: Decimal,
     slippage: Decimal,
 ) -> Decimal {
-    if !fill_policy.immediate() || slippage <= Decimal::ZERO {
-        return price;
-    }
     use rust_decimal::RoundingStrategy;
+    let min_px = Decimal::new(1, 2);
+    let max_px = Decimal::new(99, 2);
+    if !fill_policy.immediate() {
+        // Align passive/maker orders to the 0.01 tick grid conservatively
+        // (BUY down, SELL up) so sub-cent quotes (e.g. 0.9310) never trigger
+        // INVALID_ORDER_MIN_TICK_SIZE and never accidentally cross the spread.
+        return match side {
+            Side::Buy => price
+                .round_dp_with_strategy(2, RoundingStrategy::ToZero)
+                .clamp(min_px, max_px),
+            Side::Sell => price
+                .round_dp_with_strategy(2, RoundingStrategy::AwayFromZero)
+                .clamp(min_px, max_px),
+        };
+    }
+    let effective_slip = slippage.max(Decimal::ZERO);
     // Align taker crossing limits to the 0.01 tick grid (valid under both 0.01
     // and 0.001 regimes): e.g. a 0.971/0.979 TakeProfit sell with 0.03 slippage
     // lands on 0.94 instead of 0.941/0.949, preventing INVALID_ORDER_MIN_TICK_SIZE
     // rejections inside the 0.04..=0.96 cent-tick band.
     match side {
-        Side::Buy => (price + slippage)
+        Side::Buy => (price + effective_slip)
             .round_dp_with_strategy(2, RoundingStrategy::AwayFromZero)
-            .min(Decimal::new(99, 2)),
-        Side::Sell => (price - slippage)
+            .clamp(min_px, max_px),
+        Side::Sell => (price - effective_slip)
             .round_dp_with_strategy(2, RoundingStrategy::ToZero)
-            .max(Decimal::new(1, 2)),
+            .clamp(min_px, max_px),
     }
 }
 
@@ -823,10 +906,12 @@ async fn place(client: &PolySimRest, order: &PendingOrder) -> CoreResult<PlaceAc
     let submit_price =
         execution_price_for(order.side, order.fill_policy, order.price, taker_slippage());
     let body = place_body_for(&order.side, submit_price, shares, &order.token_id);
+    let post_started = std::time::Instant::now();
     let ack = client
         .place_order(&body)
         .await
         .map_err(|e| into_core_error(&e))?;
+    let post_rtt_ms = post_started.elapsed().as_millis();
     let venue_id = ack.venue_id();
     let crossed = ack_crossed(ack.status.as_deref());
     // PolySimulator's REST place has no FOK/FAK time-in-force flag: any
@@ -835,7 +920,18 @@ async fn place(client: &PolySimRest, order: &PendingOrder) -> CoreResult<PlaceAc
     // book causes adverse selection ("catching a falling knife" seconds later
     // when the market collapses). Cancel it immediately if it rested `live`.
     if should_cancel_unfilled_taker(order.fill_policy, crossed) {
-        match client.cancel_order_confirmed(&venue_id).await {
+        let cancel_started = std::time::Instant::now();
+        let cancel_res = client.cancel_order_confirmed(&venue_id).await;
+        let cancel_rtt_ms = cancel_started.elapsed().as_millis();
+        eprintln!(
+            "polysimulator-extension: unfilled taker cancel timing core_id={} venue_id={} post_rtt_ms={} cancel_rtt_ms={} total_ms={}",
+            order.core_order_id,
+            venue_id,
+            post_rtt_ms,
+            cancel_rtt_ms,
+            post_started.elapsed().as_millis()
+        );
+        match cancel_res {
             Ok(true) => {
                 return Err(CoreError::new(
                     CoreErrorCode::WouldCross,
@@ -861,6 +957,11 @@ async fn place(client: &PolySimRest, order: &PendingOrder) -> CoreResult<PlaceAc
                 );
             }
         }
+    } else if post_rtt_ms >= 500 {
+        eprintln!(
+            "polysimulator-extension: slow order egress core_id={} venue_id={} status={:?} post_rtt_ms={}",
+            order.core_order_id, venue_id, ack.status, post_rtt_ms
+        );
     }
     Ok(PlaceAck {
         venue_id,
@@ -1667,6 +1768,61 @@ mod tests {
         assert_eq!(
             execution_price_for(Side::Buy, FillPolicy::Taker, Decimal::new(31, 3), slip3),
             Decimal::new(7, 2)
+        );
+        // Maker orders and zero-slippage taker orders also snap to the 0.01
+        // tick grid so 4-decimal quotes like 0.9310 are never rejected.
+        assert_eq!(
+            execution_price_for(Side::Buy, FillPolicy::Maker, Decimal::new(9310, 4), slip3),
+            Decimal::new(93, 2)
+        );
+        assert_eq!(
+            execution_price_for(Side::Sell, FillPolicy::Maker, Decimal::new(9310, 4), slip3),
+            Decimal::new(94, 2)
+        );
+        assert_eq!(
+            execution_price_for(
+                Side::Buy,
+                FillPolicy::Taker,
+                Decimal::new(9310, 4),
+                Decimal::ZERO,
+            ),
+            Decimal::new(94, 2)
+        );
+        assert_eq!(
+            execution_price_for(
+                Side::Sell,
+                FillPolicy::Taker,
+                Decimal::new(9310, 4),
+                Decimal::ZERO,
+            ),
+            Decimal::new(93, 2)
+        );
+    }
+
+    #[test]
+    fn pool_idle_timeout_exceeds_idle_sweep_interval() {
+        let idle_sweep = Duration::from_millis(EXECUTOR_TICK_MS * SWEEP_EVERY_TICKS);
+        assert!(
+            crate::http::POOL_IDLE_TIMEOUT > idle_sweep,
+            "pool idle timeout {:?} must exceed idle sweep interval {:?} to keep TLS warm",
+            crate::http::POOL_IDLE_TIMEOUT,
+            idle_sweep
+        );
+    }
+
+    #[test]
+    fn inflight_guard_deduplicates_and_resets_on_drop() {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let first = try_claim_inflight(&flag);
+        assert!(first.is_some(), "first claim succeeds");
+        assert!(
+            try_claim_inflight(&flag).is_none(),
+            "concurrent claim is deduplicated while first is active"
+        );
+        drop(first);
+        assert!(
+            try_claim_inflight(&flag).is_some(),
+            "dropping the guard releases the slot for subsequent spawns"
         );
     }
 }

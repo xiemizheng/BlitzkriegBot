@@ -217,35 +217,37 @@ impl Core {
                 self.spot_panic_guard.last_reason(),
                 now_ms,
             );
-            let hedge_open: Vec<_> = self
-                .positions
-                .open_positions()
-                .iter()
-                .filter(|p| crate::position::is_hedge_strategy(&p.strategy))
-                .collect();
             let mut aged_unpaired = 0usize;
             let mut near_force_hedge = 0usize;
-            for p in &hedge_open {
-                let has_counterpart = hedge_open.iter().any(|other| {
-                    other.account_id == p.account_id
-                        && other.condition_id == p.condition_id
-                        && other.direction != p.direction
-                        && other.shares > Decimal::ZERO
-                });
-                if !has_counterpart && p.shares > Decimal::ZERO {
-                    if now_ms.saturating_sub(p.entered_at_ms) >= 15_000 {
-                        aged_unpaired += 1;
-                    }
-                    let near = self
-                        .books
-                        .get(&p.token_id)
-                        .and_then(|b| b.best_bid())
-                        .is_some_and(|px| {
-                            px <= self.hedge_config.force_hedge_leg_price
-                                + rust_decimal_macros::dec!(0.08)
-                        });
-                    if near {
-                        near_force_hedge += 1;
+            if !self.positions.open_positions().is_empty() {
+                let hedge_open: Vec<_> = self
+                    .positions
+                    .open_positions()
+                    .iter()
+                    .filter(|p| crate::position::is_hedge_strategy(&p.strategy))
+                    .collect();
+                for p in &hedge_open {
+                    let has_counterpart = hedge_open.iter().any(|other| {
+                        other.account_id == p.account_id
+                            && other.condition_id == p.condition_id
+                            && other.direction != p.direction
+                            && other.shares > Decimal::ZERO
+                    });
+                    if !has_counterpart && p.shares > Decimal::ZERO {
+                        if now_ms.saturating_sub(p.entered_at_ms) >= 15_000 {
+                            aged_unpaired += 1;
+                        }
+                        let near = self
+                            .books
+                            .get(&p.token_id)
+                            .and_then(|b| b.best_bid())
+                            .is_some_and(|px| {
+                                px <= self.hedge_config.force_hedge_leg_price
+                                    + rust_decimal_macros::dec!(0.08)
+                            });
+                        if near {
+                            near_force_hedge += 1;
+                        }
                     }
                 }
             }
@@ -373,7 +375,10 @@ impl Core {
             // market stress AGAINST this leg (never triggered by unpaired-only
             // self-feedback or favorable moves), immediately retire any resting
             // opposite Maker and cross as Taker instead of dragging to 0.20/0.80.
-            if self.hedge_config.enabled && self.hedge_config.regime_gate_enabled {
+            if self.hedge_config.enabled
+                && self.hedge_config.regime_gate_enabled
+                && !self.positions.open_positions().is_empty()
+            {
                 const EARLY_RESCUE_MIN_AGE_MS: i64 = 10_000;
                 const EARLY_RESCUE_MAX_BOOK_AGE_MS: i64 = 5_000;
                 let adverse_threshold = rust_decimal_macros::dec!(0.08);
@@ -684,9 +689,11 @@ impl Core {
         }
 
         // Retry buffered fills (orders registered since the event arrived).
-        let pending = self.ome.drain_pending(now_ms)?;
-        for outcome in pending {
-            self.report_fill_outcome(outcome, now_ms);
+        if self.ome.pending_unknown_count() > 0 {
+            let pending = self.ome.drain_pending(now_ms)?;
+            for outcome in pending {
+                self.report_fill_outcome(outcome, now_ms);
+            }
         }
 
         // Settlement (issue #175): a position past its market's expiry has to
@@ -996,6 +1003,13 @@ impl Core {
                 self.ome.set_escalation(&id, now_ms + timeout)?;
                 continue;
             };
+            let escalated_price = if close_leg && side == Side::Sell {
+                crate::service::marketable_exit_price(worst, self.config.exit_taker_slip_ticks)
+                    .round_dp_with_strategy(2, rust_decimal::RoundingStrategy::ToZero)
+                    .max(cap)
+            } else {
+                worst
+            };
             // issue 568 阶段一：定时 escalation 的追单是同一入腿事实链的
             // 续段 —— 成交/死亡事实寻址回声明腿（原腿 cancel 的死亡事实已
             // 落账；续段 key 在追单 place 前登记，其 Taker 成交照旧记账）。
@@ -1020,7 +1034,7 @@ impl Core {
                 condition_id: condition,
                 side,
                 mode: FillPolicy::Taker,
-                price: worst,
+                price: escalated_price,
                 size: remaining,
                 internal_key: escalated_key,
                 strategy,
@@ -1045,12 +1059,12 @@ impl Core {
             // error aborts the whole tick. Skipping instead keeps the resting
             // maker alive and re-arms the clock — the same semantics as the
             // no-depth branch above — while saying so once per order.
-            if let Err(reason) = self.escalation_guard(&req, worst) {
+            if let Err(reason) = self.escalation_guard(&req, escalated_price) {
                 if self.escalation_skips.insert(id.clone()) {
                     tracing::info!(
                         order = %id,
                         strategy = %req.strategy,
-                        price = %worst,
+                        price = %escalated_price,
                         size = %remaining,
                         reason = %reason,
                         "escalation skipped: the chase is refused by the full risk guard; maker leg kept resting"
@@ -1325,34 +1339,33 @@ impl Core {
         // run once per mirrored book and the Copy result is passed by value.
         // #462: the timestamp is the book's own RECEIVED time (see the marks
         // closure above) — the ladder must not re-arm a stale quote.
-        let book_fn = |token: &str| {
-            self.books
-                .get(token)
-                .map(|b| crate::exit_policy::BookView::from_book(b, b.received_ms))
-        };
-        if all_hold {
-            self.positions.valuate_dirty_tokens(
-                &book_fn,
-                now_ms,
-                &self.fast_path.fast_dirty_tokens,
-            );
-        } else if !self.config.replay_scheduling || self.config.backtest_fast {
-            // Legacy spelling (live kernels and plain --backtest-fast without
-            // all-hold): the base's every-tick valuate, unchanged.
-            //
-            // Issue #390 (replay scheduling): this pass is MERGED into the
-            // gated ladder below — its state update there runs at the 2×
-            // backfill rate (the base advances the counter ratchet twice per
-            // tick: once here, once in the ladder), and the mark-only refresh
-            // above carries `current_price`/`prev_price`/`last_book_ts`.
-            // Running the full valuate too would double the ratchet again on
-            // run ticks and is pure idempotent re-observation on skip ticks.
-            self.positions.valuate(&book_fn, now_ms);
+        {
+            let valuate_book_fn = |token: &str| {
+                self.books
+                    .get(token)
+                    .map(|b| crate::exit_policy::BookView::from_book(b, b.received_ms))
+            };
+            if all_hold {
+                self.positions.valuate_dirty_tokens(
+                    &valuate_book_fn,
+                    now_ms,
+                    &self.fast_path.fast_dirty_tokens,
+                );
+            } else if !self.config.replay_scheduling || self.config.backtest_fast {
+                self.positions.valuate(&valuate_book_fn, now_ms);
+            }
         }
         let intents = sell_intents;
 
         let mut jobs: Vec<ExitJob> = Vec::new();
         let mut has_job: HashSet<String> = HashSet::new();
+        let sdare_jobs = self.sdare_evaluate_open_positions(&mut has_job, now_ms);
+        jobs.extend(sdare_jobs);
+        let book_fn = |token: &str| {
+            self.books
+                .get(token)
+                .map(|b| crate::exit_policy::BookView::from_book(b, b.received_ms))
+        };
 
         // Unified single-source-of-truth exit path for hold-to-settlement
         // strategies across BOTH dry and live modes (zero mode divergence):
@@ -1441,6 +1454,9 @@ impl Core {
                 else {
                     continue;
                 };
+                if self.sdare_governs_position(&pos) && req.reason != ExitReason::ForceExit {
+                    continue;
+                }
                 let mut partial_naked_cap: Option<Decimal> = None;
                 if holds_settlement(&pos) {
                     if pos.strategy.starts_with("pair_") {
@@ -1505,6 +1521,23 @@ impl Core {
                 } else {
                     format!("{:?}", req.reason)
                 };
+                let (exit_origin, origin_reason_code) = match req.reason {
+                    ExitReason::TakeProfit
+                    | ExitReason::TrailingStop
+                    | ExitReason::RatchetFloor
+                    | ExitReason::BreakevenLock
+                    | ExitReason::StaleProfit
+                    | ExitReason::StagnantProfit
+                    | ExitReason::ThesisDeathExit
+                    | ExitReason::TimeExit => (
+                        crate::engine_split::ExitOrigin::AlphaStrategyExit,
+                        format!("alpha.exit.ladder.{reason_tag}"),
+                    ),
+                    _ => (
+                        crate::engine_split::ExitOrigin::RiskSystemicExit,
+                        format!("risk.exit.ladder.{reason_tag}"),
+                    ),
+                };
                 has_job.insert(pos.id.clone());
                 jobs.push(ExitJob {
                     position_id: pos.id.clone(),
@@ -1531,6 +1564,8 @@ impl Core {
                         (None, Some(b)) => Some(b),
                         (None, None) => None,
                     },
+                    exit_origin,
+                    origin_reason_code,
                 });
             }
 
@@ -1545,6 +1580,7 @@ impl Core {
                 let open_snapshot = self.positions.open_positions().to_vec();
                 for pos in &open_snapshot {
                     if has_job.contains(&pos.id)
+                        || self.sdare_governs_position(pos)
                         || pos.shares <= Decimal::ZERO
                         || pos.entry_price <= Decimal::ZERO
                         || crate::position::is_hedge_strategy(&pos.strategy)
@@ -1609,6 +1645,8 @@ impl Core {
                         direction: pos.direction.as_str().to_string(),
                         account_id: pos.account_id.clone(),
                         close_shares: partial_naked_cap,
+                        exit_origin: crate::engine_split::ExitOrigin::RiskSystemicExit,
+                        origin_reason_code: "risk.exit.counter_consensus_stop".to_string(),
                     });
                 }
             }
@@ -1632,6 +1670,7 @@ impl Core {
                 };
                 for pos in &open_snapshot {
                     if has_job.contains(&pos.id)
+                        || self.sdare_governs_position(pos)
                         || pos.shares <= Decimal::ZERO
                         || pos.entry_price <= Decimal::ZERO
                         || crate::position::is_hedge_strategy(&pos.strategy)
@@ -1788,6 +1827,8 @@ impl Core {
                         direction: pos.direction.as_str().to_string(),
                         account_id: pos.account_id.clone(),
                         close_shares: partial_naked_cap,
+                        exit_origin: crate::engine_split::ExitOrigin::RiskSystemicExit,
+                        origin_reason_code: "risk.exit.spot_confirmed_wide_stop".to_string(),
                     });
                 }
             }
@@ -1817,6 +1858,7 @@ impl Core {
                             && j.close_shares.is_some()
                     });
                 if has_full_job
+                    || self.sdare_governs_position(pos)
                     || pos.shares <= Decimal::ZERO
                     || pos.entry_price <= Decimal::ZERO
                     || crate::position::is_hedge_strategy(&pos.strategy)
@@ -1955,6 +1997,8 @@ impl Core {
                     direction: pos.direction.as_str().to_string(),
                     account_id: pos.account_id.clone(),
                     close_shares: partial_naked_cap,
+                    exit_origin: crate::engine_split::ExitOrigin::AlphaStrategyExit,
+                    origin_reason_code: format!("alpha.exit.{tag}"),
                 });
             }
         }
@@ -2018,7 +2062,7 @@ impl Core {
                 if has_live_sell {
                     continue;
                 }
-                let closed_here = self.ome.has_filled_sell_since_for_account(
+                let closed_here = self.ome.has_filled_non_harvest_sell_since_for_account(
                     &pos.account_id,
                     &pos.token_id,
                     pos.entered_at_ms,
@@ -2052,6 +2096,8 @@ impl Core {
                     // position's own account.
                     account_id: pos.account_id.clone(),
                     close_shares: None,
+                    exit_origin: crate::engine_split::ExitOrigin::RiskSystemicExit,
+                    origin_reason_code: "risk.exit.residual_backstop".to_string(),
                 });
             }
         }
@@ -2060,6 +2106,7 @@ impl Core {
         if self.config.auto_exits_enabled {
             self.auto_merge_hedge_exit_pairs(now_ms);
             self.sync_hedge_exit_makers(now_ms);
+            self.sync_maker_profit_harvest_orders(now_ms);
         }
         Ok(())
     }

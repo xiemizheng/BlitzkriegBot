@@ -20,7 +20,7 @@ pub(crate) fn parse_args(argv: &[String], env: &EnvVars) -> Args {
     let mut readonly = false;
     let mut tick_ms = 10u64;
     let mut seed_balance: Option<Decimal> = None;
-    let mut max_order_notional = Decimal::from(100);
+    let mut max_order_notional_cli: Option<Decimal> = None;
     let mut max_open_notional = Decimal::ZERO;
     let mut min_shares: Option<Decimal> = None;
     let mut max_shares: Option<Decimal> = None;
@@ -138,6 +138,14 @@ pub(crate) fn parse_args(argv: &[String], env: &EnvVars) -> Args {
     let mut backtest_fast = false;
     // Replay-only Smart Routing (see `Args::auto_route`).
     let mut auto_route = false;
+    let mut backtest_profile = false;
+    let mut backtest_jobs: usize = 1;
+    let mut backtest_parallel_by = String::new();
+    let mut backtest_warmup_sec: i64 = 300;
+    let mut backtest_sweeps: Vec<(String, String, Vec<String>)> = Vec::new();
+    let mut convert_bkbin: Option<String> = None;
+    let mut dump_bkbin: Option<String> = None;
+    let mut native_strategies = false;
     let mut regime_eval: Option<String> = None;
     let mut regime_report: Option<String> = None;
     let mut regime_token: Option<String> = None;
@@ -222,8 +230,11 @@ pub(crate) fn parse_args(argv: &[String], env: &EnvVars) -> Args {
                 ))
             }
             "--max-order-notional" => {
-                max_order_notional =
-                    dec_value!(it, "--max-order-notional", "want a USD amount (e.g. 100)")
+                max_order_notional_cli = Some(dec_value!(
+                    it,
+                    "--max-order-notional",
+                    "want a USD amount (e.g. 100, 0 = no CLI ceiling)"
+                ))
             }
             "--max-open-notional-usd" => {
                 max_open_notional = dec_value!(
@@ -761,6 +772,14 @@ pub(crate) fn parse_args(argv: &[String], env: &EnvVars) -> Args {
                     &mut fill_model_preset,
                     &mut dry_redeem_fail,
                     &mut dry_redeem_manual,
+                    &mut backtest_profile,
+                    &mut backtest_jobs,
+                    &mut backtest_parallel_by,
+                    &mut backtest_warmup_sec,
+                    &mut backtest_sweeps,
+                    &mut convert_bkbin,
+                    &mut dump_bkbin,
+                    &mut native_strategies,
                 ) {
                     match blitzkrieg_core::cli::classify_unknown_arg(other, allow_unknown) {
                         blitzkrieg_core::cli::UnknownArg::Reject(msg) => {
@@ -1054,6 +1073,22 @@ pub(crate) fn parse_args(argv: &[String], env: &EnvVars) -> Args {
             }
         }
     }
+    let max_order_notional_env = env.num::<Decimal>("BK_MAX_ORDER_NOTIONAL");
+    let max_order_notional_pick = pick(
+        None,
+        max_order_notional_cli,
+        max_order_notional_env,
+        Decimal::ZERO,
+    );
+    let max_order_notional = max_order_notional_pick.value;
+    let max_order_notional_explicit = max_order_notional_pick.is_explicit();
+    if max_order_notional_explicit {
+        report.push(format!(
+            "risk.max_order_notional={} ({})",
+            max_order_notional_pick.value,
+            max_order_notional_pick.source.as_str()
+        ));
+    }
     let size_pct = pick(
         None,
         size_pct,
@@ -1099,8 +1134,22 @@ pub(crate) fn parse_args(argv: &[String], env: &EnvVars) -> Args {
             notional_pct.value,
         ),
         format!(
-            "per-order bounds in force: absolute cap ${}, plus {} (relative cap ON: an over-cap order is REJECTED, never truncated, and closing intents are exempt)",
-            max_order_notional,
+            "per-order bounds in force: {}, plus {} (relative cap ON: an over-cap order is REJECTED, never truncated, and closing intents are exempt)",
+            if max_order_notional_explicit {
+                format!(
+                    "explicit {} ceiling ${} ({})",
+                    max_order_notional_pick.source.as_str(),
+                    max_order_notional,
+                    if max_order_notional <= Decimal::ZERO {
+                        "CLI ceiling cleared — account cap governs"
+                    } else {
+                        "hard ceiling on top of account cap"
+                    }
+                )
+            } else {
+                "no CLI per-order cap (default 0 = unlimited; account cap governs if configured)"
+                    .to_string()
+            },
             if notional_pct.value > Decimal::ZERO {
                 format!("{}% of the account's cash equity", notional_pct.value)
             } else {
@@ -1322,6 +1371,7 @@ pub(crate) fn parse_args(argv: &[String], env: &EnvVars) -> Args {
         tick_ms,
         seed_balance,
         max_order_notional,
+        max_order_notional_explicit,
         max_open_notional,
         min_shares,
         max_shares,
@@ -1461,6 +1511,14 @@ pub(crate) fn parse_args(argv: &[String], env: &EnvVars) -> Args {
         canonical_sizing,
         backtest_fast,
         auto_route,
+        backtest_profile,
+        backtest_jobs,
+        backtest_parallel_by,
+        backtest_warmup_sec,
+        backtest_sweeps,
+        convert_bkbin,
+        dump_bkbin,
+        native_strategies,
         regime_eval,
         regime_report,
         regime_token,

@@ -38,6 +38,10 @@ pub struct RiskLimitsResult {
     pub min_shares: Option<Decimal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_shares: Option<Decimal>,
+    /// Stale Maker entry sweep TTL in seconds (`0` = disabled). Additive
+    /// optional field — omitted when `None` to keep the wire golden intact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maker_entry_stale_ttl_sec: Option<i64>,
     /// #277: durability fault state for the target account (ledger journal,
     /// order log, applied-fill idempotency log). When `active == true`, new
     /// entries are refused fail-closed with `RiskRejected` while exits keep
@@ -50,6 +54,182 @@ pub struct RiskLimitsResult {
     /// Additive optional field — omitted when `None` so frozen goldens stay identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sdare: Option<crate::risk::adaptive_engine::SdareStatusView>,
+    /// Single-source-of-truth effective risk profile: exact enforced limits
+    /// and provenance for the target account, computed from the same runtime
+    /// getters the order pipeline uses. Omitted when `None` so frozen goldens
+    /// stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_profile: Option<EffectiveRiskProfile>,
+}
+
+/// One enforced limit with provenance and an optional human-readable override note.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EffectiveBoundView {
+    pub value: String,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Enforced multi-modal capital bulkhead posture (visible even when disabled).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EffectiveBulkheadView {
+    pub enabled: bool,
+    pub directional_pct: String,
+    pub market_making_pct: String,
+    pub arbitrage_pct: String,
+    pub hedge_reserve_pct: String,
+}
+
+/// Complete, authoritative runtime risk profile for one account.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EffectiveRiskProfile {
+    pub account_id: String,
+    pub per_order_cap_usd: EffectiveBoundView,
+    pub size_pct: EffectiveBoundView,
+    pub min_budget_usd: EffectiveBoundView,
+    pub min_equity_usd: EffectiveBoundView,
+    pub min_shares: EffectiveBoundView,
+    pub max_shares: EffectiveBoundView,
+    pub max_positions: EffectiveBoundView,
+    pub max_positions_per_asset: EffectiveBoundView,
+    pub max_same_direction_per_round: EffectiveBoundView,
+    pub max_daily_loss_usd: EffectiveBoundView,
+    pub max_daily_loss_equity_pct: EffectiveBoundView,
+    pub max_order_notional_pct: EffectiveBoundView,
+    pub max_open_notional_usd: EffectiveBoundView,
+    pub max_single_loss_usd: EffectiveBoundView,
+    pub max_position_size: EffectiveBoundView,
+    pub account_max_consecutive_losses: EffectiveBoundView,
+    pub account_cooldown_minutes: EffectiveBoundView,
+    pub strategy_max_consecutive_losses: EffectiveBoundView,
+    pub bulkhead: EffectiveBulkheadView,
+    pub cli_overrides: Vec<String>,
+}
+
+/// Policy sub-section accepted by atomic `risk.setProfile` (no ghost
+/// `maxBudgetUsd` or duplicate `budgetRatio` — sizing bounds live solely in
+/// `systemic`).
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetRiskProfilePolicyParams {
+    #[serde(default, with = "crate::decimal::opt")]
+    pub min_budget_usd: Option<Decimal>,
+    #[serde(default, with = "crate::decimal::opt")]
+    pub min_equity_usd: Option<Decimal>,
+    #[serde(default)]
+    pub rules: Option<Vec<crate::execution_policy::Rule>>,
+}
+
+/// Atomic single-RPC risk profile write (`risk.setProfile`). Validates every
+/// present section before mutating any state or durable storage.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetRiskProfileParams {
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub systemic: Option<SetSystemicLimitsParams>,
+    #[serde(default)]
+    pub exit: Option<crate::schema::SetExitParams>,
+    #[serde(default)]
+    pub policy: Option<SetRiskProfilePolicyParams>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Reply returned by `risk.setProfile`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RiskProfileUpdate {
+    pub account_id: String,
+    pub applied_sections: Vec<&'static str>,
+    pub persisted: bool,
+    pub persistence: &'static str,
+    pub profile: EffectiveRiskProfile,
+}
+
+/// Optional patch for `AdaptiveProfitConfig` in `risk.setSdare`.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SdareAdaptiveProfitPatch {
+    #[serde(default, with = "crate::decimal::opt")]
+    pub min_activation_mfe_pct: Option<Decimal>,
+    #[serde(default, with = "crate::decimal::opt")]
+    pub base_giveback_ratio: Option<Decimal>,
+    #[serde(default, with = "crate::decimal::opt")]
+    pub tight_giveback_ratio: Option<Decimal>,
+    #[serde(default)]
+    pub expiry_compression_sec: Option<i64>,
+    #[serde(default, with = "crate::decimal::opt")]
+    pub thin_liquidity_ratio: Option<Decimal>,
+    #[serde(default, with = "crate::decimal::opt")]
+    pub partial_reduce_fraction: Option<Decimal>,
+    #[serde(default)]
+    pub decision_ttl_ms: Option<i64>,
+}
+
+/// Optional patch for `ThesisDeathConfig` in `risk.setSdare`.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SdareThesisDeathPatch {
+    #[serde(default, with = "crate::decimal::opt")]
+    pub min_entry_obi: Option<Decimal>,
+    #[serde(default, with = "crate::decimal::opt")]
+    pub obi_collapse_threshold: Option<Decimal>,
+    #[serde(default, with = "crate::decimal::opt")]
+    pub spot_reversal_bps: Option<Decimal>,
+    #[serde(default, with = "crate::decimal::opt")]
+    pub liquidity_collapse_ratio: Option<Decimal>,
+    #[serde(default, with = "crate::decimal::opt")]
+    pub spread_widening_mult: Option<Decimal>,
+    #[serde(default, with = "crate::decimal::opt")]
+    pub max_price_impact_ratio: Option<Decimal>,
+    #[serde(default, with = "crate::decimal::opt")]
+    pub weakening_threshold: Option<Decimal>,
+    #[serde(default, with = "crate::decimal::opt")]
+    pub dead_threshold: Option<Decimal>,
+    #[serde(default)]
+    pub decision_ttl_ms: Option<i64>,
+}
+
+/// Params of `risk.setSdare`: per-account SDARE control mode & threshold update.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetSdareParams {
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub control_mode: Option<crate::risk::hard_kernel::AdaptiveControlMode>,
+    #[serde(default)]
+    pub adaptive_profit: Option<SdareAdaptiveProfitPatch>,
+    #[serde(default)]
+    pub thesis_death: Option<SdareThesisDeathPatch>,
+    #[serde(default)]
+    pub reset_defaults: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Audited receipt returned by `risk.setSdare`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSdareResult {
+    pub account_id: String,
+    pub previous_mode: crate::risk::hard_kernel::AdaptiveControlMode,
+    pub control_mode: crate::risk::hard_kernel::AdaptiveControlMode,
+    pub cancelled_exit_orders: usize,
+    pub persisted: bool,
+    pub persistence: &'static str,
+    pub effect: &'static str,
+    pub at_ms: i64,
+    pub actor: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub sdare: crate::risk::adaptive_engine::SdareStatusView,
 }
 
 /// #277: per-account persistence durability status exposed by `risk.limits`.
@@ -133,8 +313,10 @@ impl RiskLimitsResult {
             max_positions: None,
             min_shares: None,
             max_shares: None,
+            maker_entry_stale_ttl_sec: None,
             persistence_fault: None,
             sdare: None,
+            effective_profile: None,
         }
     }
 }
@@ -387,6 +569,18 @@ pub struct SetSystemicLimitsParams {
     pub min_shares: Option<Decimal>,
     #[serde(default, with = "crate::decimal::opt")]
     pub max_shares: Option<Decimal>,
+    /// 单币种并发持仓上限（`>= 1`）。按账户隔离并持久化至 SQLite
+    /// `account_settings` 键 `positions.max_positions_per_asset`。
+    #[serde(default)]
+    pub max_positions_per_asset: Option<u32>,
+    /// 多模态资金隔舱隔离总开关。热写入立即生效，持久化至 SQLite
+    /// `account_settings` 键 `risk.bulkhead_enabled`。
+    #[serde(default)]
+    pub bulkhead_enabled: Option<bool>,
+    /// Maker 挂单超时撤单（秒，0 = 关闭，最大 600）。热写入立即生效，持久化至
+    /// SQLite `account_settings` 键 `engine.maker_entry_stale_ttl_ms`。
+    #[serde(default)]
+    pub maker_entry_stale_ttl_sec: Option<i64>,
     /// Free-text note from the caller, echoed into the audit line.
     #[serde(default)]
     pub reason: Option<String>,
@@ -406,6 +600,9 @@ impl SetSystemicLimitsParams {
             && self.max_positions.is_none()
             && self.min_shares.is_none()
             && self.max_shares.is_none()
+            && self.max_positions_per_asset.is_none()
+            && self.bulkhead_enabled.is_none()
+            && self.maker_entry_stale_ttl_sec.is_none()
     }
 }
 
@@ -452,7 +649,5 @@ pub struct SystemicLimitUpdate {
 }
 
 /// [`SystemicLimitUpdate::note`] — one spelling, used by the reply and the log.
-pub const SYSTEMIC_LIMIT_UPDATE_NOTE: &str = "single-loss + position-size live, drawdown budget + breaker pair arm \
-     next session; persisted to the kernel's store (SQLite when the DB is \
-     open, the .env BK_RISK_* keys otherwise) — in-memory only when no \
-     carrier is wired";
+pub const SYSTEMIC_LIMIT_UPDATE_NOTE: &str = "all systemic bounds are live immediately; \
+     persisted to SQLite when the DB is open, in-memory only when no carrier is wired";

@@ -4,7 +4,7 @@
 
 use crate::engine::DataEvent;
 use rust_decimal::Decimal;
-use strategy_logic::market_regime::{MarketRegime, MarketRegimeConfig};
+use strategy_logic::market_regime::MarketRegimeConfig;
 
 use super::driver::EventBacktester;
 
@@ -28,11 +28,14 @@ impl EventBacktester {
         };
         let mut feed = |token: &str, mid: Option<Decimal>| {
             if let Some(mid) = mid {
-                let machine = self
-                    .regimes
-                    .entry(token.to_string())
-                    .or_insert_with(|| MarketRegime::new(MarketRegimeConfig::default()));
-                machine.on_price(at_ms, mid);
+                if let Some(machine) = self.regimes.get_mut(token) {
+                    machine.on_price(at_ms, mid);
+                } else {
+                    let mut machine =
+                        crate::smart_sizing::FastTokenRegime::new(MarketRegimeConfig::default());
+                    machine.on_price(at_ms, mid);
+                    self.regimes.insert(token.to_string(), machine);
+                }
             }
         };
         match ev {

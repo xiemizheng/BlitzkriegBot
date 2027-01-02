@@ -24,6 +24,7 @@
 
 #[cfg(feature = "strategy-loading")]
 pub mod foreign;
+pub mod native_5m;
 pub mod shadow_twin;
 // Test-only hosted adapters (enabled for tests or when dev-support is needed).
 #[cfg(any(test, feature = "test-support"))]
@@ -231,6 +232,31 @@ pub struct HeldPosition {
     pub round_slot: i64,
 }
 
+/// Zero-allocation numeric summary of a token's local L2 book for native Rust
+/// strategies (avoids `Decimal::to_string()` and `BookUpdate` heap allocations).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BookSummary {
+    pub best_bid: f64,
+    pub best_ask: f64,
+    pub best_bid_dec: Option<Decimal>,
+    pub best_ask_dec: Option<Decimal>,
+    pub mid: f64,
+    pub ask_depth: f64,
+    pub bid_depth: f64,
+    pub ask_depth_dec: Decimal,
+    pub has_bid: bool,
+    pub has_ask: bool,
+    pub fresh: bool,
+}
+
+/// Immutable per-tick projection constructed once by the engine and shared
+/// read-only across every strategy evaluated in that cycle.
+#[derive(Debug, Clone)]
+pub struct SharedTickView {
+    pub books: Vec<(std::sync::Arc<blitzkrieg_strategy_api::BookUpdate>, bool)>,
+    pub markets_info: std::sync::Arc<[blitzkrieg_strategy_api::MarketInfo]>,
+}
+
 /// Read-only host market view handed to a strategy for one evaluation cycle.
 pub struct StrategyCtx<'a> {
     markets: &'a [CryptoMarket],
@@ -238,6 +264,8 @@ pub struct StrategyCtx<'a> {
     time_left_sec: i64,
     now_ms: i64,
     fresh_book: &'a dyn Fn(&str) -> Option<OrderbookSnapshot>,
+    #[allow(clippy::type_complexity)]
+    book_summary: Option<&'a dyn Fn(&str) -> Option<BookSummary>>,
     /// THIS strategy's open positions, as of the start of this cycle. Empty
     /// unless the host pushes one (`Engine::set_positions_view`) — every
     /// existing call site keeps the old shape, and strategies that never read
@@ -251,6 +279,15 @@ pub struct StrategyCtx<'a> {
     /// 数据源)，as of this cycle. Empty unless the host pushes one — every
     /// existing call site keeps the old shape.
     pair_views: &'a [crate::pair::PairView],
+    /// Optional shared read-only tick projection built once per tick.
+    shared_view: Option<&'a SharedTickView>,
+    /// Optional shared host `SpotFeed` updated once per spot tick for native strategies.
+    shared_spot_feed: Option<&'a native_5m::common::SpotFeed>,
+    /// Optional shared per-asset K-line & L2 microstructure features (`bk.features`).
+    market_features:
+        Option<&'a std::collections::HashMap<String, blitzkrieg_lua_runtime::MarketFeatureView>>,
+    /// Optional precomputed `(up_summary, down_summary)` aligned 1:1 with `markets`.
+    book_summaries: Option<&'a [(Option<BookSummary>, Option<BookSummary>)]>,
 }
 
 impl<'a> StrategyCtx<'a> {
@@ -267,10 +304,100 @@ impl<'a> StrategyCtx<'a> {
             time_left_sec,
             now_ms,
             fresh_book,
+            book_summary: None,
             held_positions: &[],
             unified_events: &[],
             pair_views: &[],
+            shared_view: None,
+            shared_spot_feed: None,
+            market_features: None,
+            book_summaries: None,
         }
+    }
+
+    /// Attach a shared host `SpotFeed` so native strategies avoid per-strategy spot maps.
+    pub fn with_spot_feed(mut self, feed: &'a native_5m::common::SpotFeed) -> Self {
+        self.shared_spot_feed = Some(feed);
+        self
+    }
+
+    /// Read the shared host `SpotFeed`, if provided.
+    #[inline]
+    pub fn spot_feed(&self) -> Option<&'a native_5m::common::SpotFeed> {
+        self.shared_spot_feed
+    }
+
+    /// Attach the per-tick read-only market features map (`bk.features`).
+    pub fn with_market_features(
+        mut self,
+        features: &'a std::collections::HashMap<String, blitzkrieg_lua_runtime::MarketFeatureView>,
+    ) -> Self {
+        self.market_features = Some(features);
+        self
+    }
+
+    /// Read the per-tick market features map, if provided.
+    #[inline]
+    pub fn market_features(
+        &self,
+    ) -> Option<&'a std::collections::HashMap<String, blitzkrieg_lua_runtime::MarketFeatureView>>
+    {
+        self.market_features
+    }
+
+    /// Read one asset's market feature snapshot (case-insensitive), if present.
+    #[inline]
+    pub fn market_feature(
+        &self,
+        asset: &str,
+    ) -> Option<&'a blitzkrieg_lua_runtime::MarketFeatureView> {
+        let map = self.market_features?;
+        map.get(asset)
+            .or_else(|| map.get(&asset.to_ascii_uppercase()))
+    }
+
+    /// Attach precomputed `(up, down)` book summaries aligned 1:1 with `markets`.
+    pub fn with_market_book_summaries(
+        mut self,
+        summaries: &'a [(Option<BookSummary>, Option<BookSummary>)],
+    ) -> Self {
+        self.book_summaries = Some(summaries);
+        self
+    }
+
+    /// Read the precomputed book summary for `(market_idx, is_up)` in O(1), if present.
+    /// Returns `Some(summary_or_none)` when the host attached precomputed summaries
+    /// (avoiding redundant fallback lookups on stale/empty books), or `None` when absent.
+    #[inline]
+    pub fn market_book_summary(
+        &self,
+        market_idx: usize,
+        is_up: bool,
+    ) -> Option<Option<BookSummary>> {
+        let pair = self.book_summaries?.get(market_idx)?;
+        Some(if is_up { pair.0 } else { pair.1 })
+    }
+
+    /// Attach a zero-allocation numeric book summary provider for native strategies.
+    pub fn with_book_summary(mut self, f: &'a dyn Fn(&str) -> Option<BookSummary>) -> Self {
+        self.book_summary = Some(f);
+        self
+    }
+
+    /// Zero-allocation numeric book summary for `token_id`, if provided by the host.
+    pub fn book_summary(&self, token_id: &str) -> Option<BookSummary> {
+        self.book_summary.and_then(|f| f(token_id))
+    }
+
+    /// Attach a pre-built read-only [`SharedTickView`] reused across strategies.
+    pub fn with_shared_view(mut self, view: &'a SharedTickView) -> Self {
+        self.shared_view = Some(view);
+        self
+    }
+
+    /// Read-only shared projection for this cycle, if the host built one.
+    pub fn shared_view(&self) -> Option<&'a SharedTickView> {
+        self.shared_view
     }
 
     /// The full constructor: same view plus THIS strategy's open positions
@@ -352,8 +479,48 @@ pub trait EngineStrategy: Send + Sync {
         false
     }
 
+    /// Whether this strategy consumes `StrategyCtx::shared_view()` (`BookUpdate`
+    /// projections built once per tick for Lua VM marshaling). Native dual-track
+    /// strategies read zero-allocation `BookSummary` directly and return `false`
+    /// while still returning `true` for `is_scripted()` so their enable/reseed
+    /// lifecycle stays byte-identical to their Lua counterparts.
+    fn needs_shared_tick_view(&self) -> bool {
+        self.is_scripted()
+    }
+
+    /// Whether this strategy requires `on_book` snapshot fan-out. Strategies
+    /// with empty `on_book` return `false` so the engine can skip building
+    /// `OrderbookSnapshot` allocations when no active consumer needs them.
+    fn needs_on_book(&self) -> bool {
+        true
+    }
+
+    /// Whether this strategy needs a full `OrderbookSnapshot` (cloned bid/ask
+    /// depth ladders) in `on_book`, or only the scalar mid price via
+    /// [`Self::on_book_mid`]. Defaults to `self.needs_on_book()` for full
+    /// backwards compatibility.
+    fn needs_full_on_book_snapshot(&self) -> bool {
+        self.needs_on_book()
+    }
+
+    /// Whether this strategy consumes closed K-line bars via `on_kline`.
+    fn needs_on_kline(&self) -> bool {
+        false
+    }
+
+    /// Whether this strategy needs per-tick `on_spot` fan-out. Native dual-track
+    /// strategies read the engine's shared `SpotFeed` via `StrategyCtx::spot_feed()`
+    /// and override this to `false` to eliminate N-way redundant spot map updates.
+    fn needs_on_spot(&self) -> bool {
+        true
+    }
+
     /// Observe a book / top-of-book update (own trend/price state).
     fn on_book(&mut self, token_id: &str, snap: &OrderbookSnapshot, now_ms: i64);
+
+    /// Zero-allocation scalar mid-price book callback invoked when
+    /// `needs_on_book()` is true and `needs_full_on_book_snapshot()` is false.
+    fn on_book_mid(&mut self, _token_id: &str, _mid: Decimal, _now_ms: i64) {}
 
     /// A new round started (per-round state reset). Carries the round's real
     /// timing — the slot, seconds remaining, and the host clock at the
@@ -378,6 +545,13 @@ pub trait EngineStrategy: Send + Sync {
 
     /// Tokens whose setup broke since the last call; the host cancels their
     /// resting entry bids. Drains: each break is returned exactly once.
+    /// Whether this strategy can ever emit book-break records from `take_breaks()`.
+    /// Native strategies that never emit breaks override this to `false` to skip
+    /// dynamic dispatch on every engine cycle.
+    fn may_emit_breaks(&self) -> bool {
+        true
+    }
+
     fn take_breaks(&mut self) -> Vec<(String, Decimal)> {
         Vec::new()
     }
@@ -679,6 +853,27 @@ pub trait EngineStrategy: Send + Sync {
     fn arb_leg_accounts(&self) -> Option<Vec<String>> {
         None
     }
+
+    /// Enable or disable opt-in per-stage timing collection inside the strategy
+    /// adapter (used exclusively by `--backtest-profile`; zero overhead when off).
+    fn set_profile_enabled(&mut self, _enabled: bool) {}
+
+    /// Drain accumulated per-stage timing counters since the previous call.
+    fn take_profile_timing(&mut self) -> StrategyEvalTiming {
+        StrategyEvalTiming::default()
+    }
+}
+
+/// Accumulated nanosecond timings emitted by a strategy adapter when backtest
+/// stage profiling is enabled.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StrategyEvalTiming {
+    pub marshal_ns: u64,
+    pub lua_vm_ns: u64,
+    pub output_ns: u64,
+    pub on_book_marshal_ns: u64,
+    pub on_book_vm_ns: u64,
+    pub on_book_calls: u64,
 }
 
 #[cfg(test)]

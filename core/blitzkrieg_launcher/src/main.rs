@@ -171,8 +171,8 @@ use bin_support::boot::{
     risk_state_path_for, round_duration_source_from, run_net_check,
 };
 use bin_support::subcommands::{
-    run_backtest, run_blueprint_compile, run_mode_backtest, run_regime_eval, run_replay,
-    run_replay_near_miss,
+    run_backtest, run_blueprint_compile, run_convert_bkbin, run_dump_bkbin, run_mode_backtest,
+    run_regime_eval, run_replay, run_replay_near_miss,
 };
 
 fn main() -> anyhow::Result<()> {
@@ -598,6 +598,7 @@ async fn async_main(
         default_maker_timeout_ms: 5000,
         risk: RiskConfig {
             max_order_notional: args.max_order_notional,
+            max_order_notional_explicit: args.max_order_notional_explicit,
             // #202: the same bound as a share of the account (0 = off).
             max_order_notional_pct: args.max_order_notional_pct,
             max_open_notional_usd: args.max_open_notional,
@@ -1027,9 +1028,18 @@ async fn async_main(
         // (same posture as `fee_schedule_replay`), so every MAKER fill the
         // replay settles earns the modeled pool share.
         cfg.model_maker_rebate = args.maker_rebate;
+        cfg.prefer_native_strategies = args.native_strategies;
         // #351: an explicit mode takes the mode runner (mine / verify /
         // sweep); an empty mode keeps the historic single-run shape so every
         // existing gate and script is byte-identical.
+        if let Some(out_path) = &args.convert_bkbin {
+            run_convert_bkbin(path, out_path);
+            return Ok(());
+        }
+        if let Some(out_path) = &args.dump_bkbin {
+            run_dump_bkbin(path, out_path);
+            return Ok(());
+        }
         if args.backtest_mode.is_empty() {
             run_backtest(
                 path,
@@ -1039,6 +1049,11 @@ async fn async_main(
                 args.backtest_tail_ms,
                 args.backtest_knobs,
                 args.auto_route,
+                args.backtest_profile,
+                args.backtest_jobs,
+                &args.backtest_parallel_by,
+                args.backtest_warmup_sec,
+                args.backtest_sweeps,
             );
         } else {
             run_mode_backtest(
@@ -1051,6 +1066,8 @@ async fn async_main(
                 &args.backtest_mode,
                 args.verify_latency_ms,
                 args.auto_route,
+                args.backtest_profile,
+                args.backtest_jobs,
             );
         }
         return Ok(());
@@ -1087,6 +1104,29 @@ async fn async_main(
         eprintln!(
             "blitzkrieg-core: --auto-route only applies to a replay; pass --backtest <archive.jsonl> \
              (live smart routing is controlled via BK_AUTO_STRATEGY_ROUTE / account settings)"
+        );
+        std::process::exit(2);
+    }
+    if args.convert_bkbin.is_some() {
+        eprintln!(
+            "blitzkrieg-core: --convert-bkbin only applies to a replay; pass --backtest <archive.jsonl>"
+        );
+        std::process::exit(2);
+    }
+    if args.dump_bkbin.is_some() {
+        eprintln!(
+            "blitzkrieg-core: --dump-bkbin only applies to a replay; pass --backtest <archive.bkbin>"
+        );
+        std::process::exit(2);
+    }
+    if args.backtest_profile
+        || args.backtest_jobs > 1
+        || !args.backtest_parallel_by.is_empty()
+        || !args.backtest_sweeps.is_empty()
+    {
+        eprintln!(
+            "blitzkrieg-core: --backtest-profile/--backtest-jobs/--backtest-parallel-by/--backtest-sweep \
+             only apply to a replay; pass --backtest <archive.jsonl>"
         );
         std::process::exit(2);
     }

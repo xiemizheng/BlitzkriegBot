@@ -244,8 +244,8 @@ fn smart_route_active_pool_honors_registered_pool_and_defensive_mined_gate() {
     let pool = guard.smart_route_active_pool(T0 + 1_000);
     assert!(pool.contains(&"btc_vol_breakout_5m_taker".to_string()));
     assert!(
-        !pool.contains(&"elevated_vol_breakout_maker".to_string()),
-        "high-vol breakout specialist must stay dormant in CalmRange"
+        pool.contains(&"elevated_vol_breakout_maker".to_string()),
+        "elevated_vol_breakout_maker is admitted across non-toxic CalmRange/VolExpansion"
     );
     assert!(pool.contains(&"custom_balanced_specialist".to_string()));
     assert!(
@@ -277,8 +277,8 @@ fn smart_route_active_pool_honors_registered_pool_and_defensive_mined_gate() {
         "unlisted mined_* must be blocked in defensive ChopWhipsaw"
     );
     assert!(
-        g_chop.is_strategy_allowed_in_current_pattern("mid_reversion_5m_taker"),
-        "explicitly allowlisted defensive mean-reversion strategy stays permitted in ChopWhipsaw"
+        g_chop.is_strategy_allowed_in_current_pattern("elevated_mid_surge_5m_maker"),
+        "explicitly allowlisted ChopWhipsaw specialist stays permitted in ChopWhipsaw"
     );
 }
 

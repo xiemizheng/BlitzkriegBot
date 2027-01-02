@@ -153,6 +153,16 @@ impl Core {
                     .as_ref()
                     .map(|e| e.gate_tally(&name))
                     .unwrap_or_default();
+                let entry_budget = self
+                    .engine
+                    .as_ref()
+                    .map(|e| e.entry_budget_usd(&name))
+                    .unwrap_or(effective.size_usd);
+                let effective_size_usd = if effective.size_pct > Decimal::ZERO {
+                    entry_budget
+                } else {
+                    effective.size_usd
+                };
                 let mut row = serde_json::json!({
                     "name": name,
                     "enabled": enabled.contains(&name),
@@ -168,7 +178,7 @@ impl Core {
                         .and_then(|l| l.max_open_notional_usd)
                         .map(dec_json),
                     "sizingSource": if effective.strategy_scoped { "strategy" } else { "global" },
-                    "effectiveSizeUsd": dec_json(effective.size_usd),
+                    "effectiveSizeUsd": dec_json(effective_size_usd),
                     "effectiveMinShares": dec_json(effective.min_shares),
                     "effectiveMaxShares": dec_json(effective.max_shares),
                     "sizeWeight": effective.size_weight.map(dec_json),
@@ -177,12 +187,7 @@ impl Core {
                     // this account commit per entry?" is a number on the panel
                     // rather than a reading of the flags.
                     "effectiveSizePct": dec_json(effective.size_pct),
-                    "entryBudgetUsd": dec_json(
-                        self.engine
-                            .as_ref()
-                            .map(|e| e.entry_budget_usd(&name))
-                            .unwrap_or(effective.size_usd),
-                    ),
+                    "entryBudgetUsd": dec_json(entry_budget),
                     // ── E2-b declared gate exemptions + per-strategy gate counts ──
                     "gateExemptions": declared.gates(),
                     // D-31: the declared `time_left_sec` floor, or null when the
@@ -1009,7 +1014,8 @@ impl Core {
                     None,
                 );
             }
-            if acct.is_some_and(|a| !a.credential_keys.loaded) && !venue_reported {
+            let creds_loaded = self.is_account_credentials_loaded(account_id);
+            if acct.is_some() && !creds_loaded && !venue_reported {
                 push_item(
                     &mut items,
                     "live_credentials_missing",
@@ -1317,12 +1323,14 @@ impl Core {
                 "warn",
                 "入场信号 100% 被拒单",
                 format!(
-                    "累计尝试下单 {} 次，已受理 0 次，拒单 {} 次（S1预检={} S2账户={} S3风控路由={} S4流动性={} S5提交={}）；{top_hint}",
+                    "累计尝试下单 {} 次，已受理 0 次，拒单 {} 次（S1预检={} S2账户={} S3风控路由={}(Alpha={} Risk={}) S4流动性={} S5提交={}）；{top_hint}",
                     af.entry_attempts,
                     total_stage_rej,
                     af.rejected_stage1_preflight,
                     af.rejected_stage2_account_venue,
                     af.rejected_stage3_risk_route,
+                    af.rejected_stage3_alpha_route,
+                    af.rejected_stage3_risk_engine,
                     af.rejected_stage4_liquidity,
                     af.rejected_stage5_submit,
                 ),
@@ -1582,6 +1590,8 @@ impl Core {
         if let Some(c) = equity_cap {
             worst = worst.min(c);
         }
+        let active_id = self.accounts.active_id().as_str();
+        let active_cap = self.risk.per_order_cap(active_id).unwrap_or(Decimal::ZERO);
         serde_json::json!({
             "equityUsd": dec_json(equity),
             "minShares": dec_json(globals.min_shares),
@@ -1590,7 +1600,7 @@ impl Core {
             "shareBandUsd": dec_json(share_band),
             "sizePct": dec_json(globals.size_pct),
             "sizeBudgetUsd": size_budget.map(dec_json),
-            "maxOrderNotionalUsd": dec_json(risk.systemic.account.max_order_notional_usd.value()),
+            "maxOrderNotionalUsd": dec_json(active_cap),
             "maxOrderNotionalPct": dec_json(risk.max_order_notional_pct),
             "equityCapUsd": equity_cap.map(dec_json),
             "worstCaseOrderUsd": dec_json(worst),

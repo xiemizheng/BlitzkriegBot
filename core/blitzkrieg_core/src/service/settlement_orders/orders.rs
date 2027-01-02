@@ -484,6 +484,16 @@ impl Core {
                     })
                 };
                 if let Some((_, worst, chase_size)) = walked {
+                    let escalated_price = if close_leg && o.side == Side::Sell {
+                        crate::service::marketable_exit_price(
+                            worst,
+                            self.config.exit_taker_slip_ticks,
+                        )
+                        .round_dp_with_strategy(2, rust_decimal::RoundingStrategy::ToZero)
+                        .max(cap)
+                    } else {
+                        worst
+                    };
                     let escalated_key = if close_leg {
                         format!("exit-escalated:{id}")
                     } else {
@@ -505,7 +515,7 @@ impl Core {
                         condition_id: o.condition_id.clone(),
                         side: o.side,
                         mode: FillPolicy::Taker,
-                        price: worst,
+                        price: escalated_price,
                         size: chase_size,
                         // #963 parity: a maker-first EXIT (`MakerThenTaker`)
                         // that hits `WouldCross` MUST keep close-intent status
@@ -530,7 +540,7 @@ impl Core {
                     // never had a chance. Falling through books the original
                     // venue rejection instead, which is the same handling as
                     // "no crossing depth".
-                    match self.escalation_guard(&req, worst) {
+                    match self.escalation_guard(&req, escalated_price) {
                         Ok(()) => match self.place_escalated(req, now_ms) {
                             Ok(_) => {
                                 return Ok(());
@@ -540,7 +550,7 @@ impl Core {
                         Err(reason) => tracing::info!(
                             order = %id,
                             strategy = %req.strategy,
-                            price = %worst,
+                            price = %escalated_price,
                             size = %req.size,
                             reason = %reason,
                             "escalation skipped after WouldCross: the chase is refused by the full risk guard"
@@ -557,6 +567,9 @@ impl Core {
                     .get_mut(&strategy_acc_key(&o.strategy, o.account_id.as_str()))
             {
                 acc.placed = acc.placed.saturating_sub(1);
+            }
+            if o.internal_key.starts_with("exit-sdare:") {
+                self.sdare_note_exit_reject(o.account_id.as_str(), &o.token_id, &e.message, now_ms);
             }
             self.note_venue_rejection(
                 &o.internal_key,
@@ -1394,7 +1407,48 @@ impl Core {
                             // SAME family.
                             round_duration_sec: eff_sec,
                         };
-                        self.positions.open(p, now_ms).id
+                        let asset = p.asset.clone();
+                        let entry_px = p.entry_price;
+                        let p_dir = p.direction;
+                        let p_round_slot = p.round_slot;
+                        let p_round_dur = p.round_duration_sec;
+                        let p_expires_at = p.expires_at_ms;
+                        let id = self.positions.open(p, now_ms).id;
+                        let spot_px = self.fair_value_engine.latest_spot_price(&asset);
+                        let spot_lead_bps = self.sdare_spot_lead_bps_for(
+                            &asset,
+                            p_dir,
+                            p_round_dur,
+                            p_round_slot,
+                            now_ms,
+                            false,
+                        );
+                        let entry_expected_edge = self
+                            .sdare_fair_value_for(
+                                &asset,
+                                p_dir,
+                                p_round_dur,
+                                p_round_slot,
+                                p_expires_at,
+                                now_ms,
+                            )
+                            .map(|(est, _)| {
+                                (est.fair_prob - entry_px)
+                                    .max(Decimal::new(2, 2))
+                                    .round_dp(4)
+                            });
+                        let regime = self.spot_panic_guard.level().as_str();
+                        let thesis = self.capture_entry_thesis_for_token(
+                            &d.token_id,
+                            entry_px,
+                            spot_px,
+                            spot_lead_bps,
+                            regime,
+                            entry_expected_edge,
+                            now_ms,
+                        );
+                        self.positions.attach_entry_thesis(&id, thesis);
+                        id
                     }
                 };
                 // Accrue the basis, the fee and the role from the actual fill.
@@ -1465,6 +1519,15 @@ impl Core {
                             d.role,
                             maker_rebate_usd,
                         );
+                        if d.delta > Decimal::ZERO
+                            && self
+                                .ome
+                                .get(&d.order_id)
+                                .is_some_and(|o| o.internal_key.starts_with("exit-sdare:"))
+                        {
+                            let remaining = left.unwrap_or(Decimal::ZERO).max(Decimal::ZERO);
+                            self.sdare_note_exit_fill(d.account_id.as_str(), &id, remaining);
+                        }
                         // A reversal that is already accounted for on a CLOSED
                         // trade has nothing open to accrue onto; the cash is
                         // refunded but the realized record stands. Say so — a

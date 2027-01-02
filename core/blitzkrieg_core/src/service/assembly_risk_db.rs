@@ -107,11 +107,13 @@ impl Core {
         let default_id = crate::model::default_account_id();
         if let Some(row) = risks.get(default_id.as_str()) {
             self.risk.config_mut().systemic.account = row.clone();
-            // issue #1199 P1-6: 矩阵 max_daily_drawdown_usd 即日亏熔断预算（risk/limits.rs §4.2：
-            // "THE SAME BUDGET … no second daily-loss counter exists"）。库里的行到位后同步进
-            // PositionConfig，使日亏熔断器（daily_loss_gate.rs）读到持久化后的真实值；0 = off，
-            // 语义与熔断器一致。
             self.config.positions.max_daily_loss_usd = row.max_daily_drawdown_usd.value();
+        }
+        for (acct_id, row) in &risks {
+            self.config
+                .positions
+                .account_max_daily_loss_usd
+                .insert(acct_id.clone(), row.max_daily_drawdown_usd.value());
         }
         if let Some(exit) = exits.get(default_id.as_str()) {
             self.config.positions.exit = exit.clone();
@@ -146,12 +148,14 @@ impl Core {
         db: &crate::risk::account_store::AccountRiskDb,
     ) -> Result<(), String> {
         use crate::risk::account_store::{
-            MAX_POSITIONS_SETTING, MAX_SHARES_SETTING, MIN_SHARES_SETTING, ROUND_DURATION_SETTING,
-            RUNTIME_CLOSE_ONLY_SETTING, RUNTIME_ENTRY_MAKER_TIMEOUT_MS_SETTING,
-            RUNTIME_MAX_ORDERBOOK_STALE_MS_SETTING, RUNTIME_MAX_SLIPPAGE_SETTING,
-            RUNTIME_RECONCILE_DRIFT_PCT_SETTING, RUNTIME_RECONCILE_DRIFT_USD_SETTING,
-            RUNTIME_RECONCILE_INTERVAL_SECS_SETTING, SIZE_PCT_SETTING, STRATEGIES_SETTING,
-            TRADING_ASSETS_SETTING, TRADING_WINDOWS_SETTING,
+            BULKHEAD_ENABLED_SETTING, MAKER_ENTRY_STALE_TTL_MS_SETTING,
+            MAX_POSITIONS_PER_ASSET_SETTING, MAX_POSITIONS_SETTING, MAX_SHARES_SETTING,
+            MIN_SHARES_SETTING, ROUND_DURATION_SETTING, RUNTIME_CLOSE_ONLY_SETTING,
+            RUNTIME_ENTRY_MAKER_TIMEOUT_MS_SETTING, RUNTIME_MAX_ORDERBOOK_STALE_MS_SETTING,
+            RUNTIME_MAX_SLIPPAGE_SETTING, RUNTIME_RECONCILE_DRIFT_PCT_SETTING,
+            RUNTIME_RECONCILE_DRIFT_USD_SETTING, RUNTIME_RECONCILE_INTERVAL_SECS_SETTING,
+            SDARE_CONFIG_SETTING, SIZE_PCT_SETTING, STRATEGIES_SETTING, TRADING_ASSETS_SETTING,
+            TRADING_WINDOWS_SETTING,
         };
         let settings = db
             .load_settings()
@@ -307,6 +311,33 @@ impl Core {
                 }
                 self.sync_all_shadow_execution_friction();
             }
+            if let Some(raw) = keys.get(SDARE_CONFIG_SETTING) {
+                match serde_json::from_str::<crate::risk::adaptive_engine::SdarePersistedConfig>(
+                    raw,
+                ) {
+                    Ok(cfg) => match cfg.validate() {
+                        Ok(()) => {
+                            self.account_sdare.insert(
+                                account_id_owned.clone(),
+                                crate::risk::adaptive_engine::AccountSdareState::from_persisted(
+                                    cfg,
+                                ),
+                            );
+                            self.sync_default_sdare_mirrors(&account_id_owned);
+                        }
+                        Err(reason) => tracing::warn!(
+                            account = %account_id_owned,
+                            reason = %reason,
+                            "db overlay: ignoring invalid SDARE config"
+                        ),
+                    },
+                    Err(e) => tracing::warn!(
+                        account = %account_id_owned,
+                        error = %e,
+                        "db overlay: ignoring malformed SDARE config json"
+                    ),
+                }
+            }
             if let Some(raw) = keys.get(TRADING_WINDOWS_SETTING) {
                 match serde_json::from_str::<crate::risk::trading_window::AccountTradingWindows>(
                     raw,
@@ -376,12 +407,21 @@ impl Core {
                 if let Some(raw) = keys.get(MIN_SHARES_SETTING) {
                     match raw.trim().parse::<Decimal>() {
                         Ok(v) if v >= Decimal::ZERO => {
+                            let clamped = v.max(Decimal::from(5));
+                            if clamped != v {
+                                tracing::warn!(
+                                    account = %account_id,
+                                    stored = %v,
+                                    clamped = %clamped,
+                                    "account_settings engine.min_shares < 5 — clamped to Polymarket 5-share floor"
+                                );
+                            }
                             self.config
                                 .account_min_shares
-                                .insert(account_id_owned.clone(), v);
+                                .insert(account_id_owned.clone(), clamped);
                             acct_band_changed = true;
                             if account_id.as_str() == default_id.as_str() {
-                                self.config.min_shares = v;
+                                self.config.min_shares = clamped;
                                 band_changed = true;
                             }
                         }
@@ -434,52 +474,51 @@ impl Core {
                     }
                 }
             }
-            if account_id.as_str() == default_id.as_str() {
-                // #243 Fail-Closed migration: when both legacy BK_SIZE_PCT and
-                // POLICY_BUDGET_RATIO are present, take the tighter percentage
-                // (never silently widen) and emit a clear WARN.
-                if self.config.size_pct > Decimal::ZERO {
-                    let policy_ratio = keys
-                        .get("POLICY_BUDGET_RATIO")
-                        .and_then(|raw| raw.trim().parse::<Decimal>().ok())
-                        .or_else(|| {
-                            self.execution_policy
-                                .as_ref()
-                                .map(|p| p.section_for(default_id.as_str()).budget_ratio)
-                        });
-                    if let Some(ratio) = policy_ratio
-                        && ratio > Decimal::ZERO
-                        && ratio <= Decimal::ONE
-                    {
-                        let policy_pct = ratio * Decimal::ONE_HUNDRED;
-                        if policy_pct < self.config.size_pct {
-                            tracing::warn!(
-                                target: "risk",
-                                account = %account_id,
-                                bk_size_pct = %self.config.size_pct,
-                                policy_budget_ratio = %ratio,
-                                effective_pct = %policy_pct,
-                                "both legacy BK_SIZE_PCT and POLICY_BUDGET_RATIO are set; \
-                                 taking tighter bound fail-closed"
-                            );
-                            self.config.size_pct = policy_pct;
-                            if let Some(engine) = self.engine.as_mut() {
-                                engine.set_size_pct(policy_pct);
-                            }
-                        } else if policy_pct > self.config.size_pct {
-                            tracing::warn!(
-                                target: "risk",
-                                account = %account_id,
-                                bk_size_pct = %self.config.size_pct,
-                                policy_budget_ratio = %ratio,
-                                effective_pct = %self.config.size_pct,
-                                "both legacy BK_SIZE_PCT and POLICY_BUDGET_RATIO are set; \
-                                 keeping tighter BK_SIZE_PCT fail-closed"
-                            );
+            if let Some(raw) = keys.get(MAX_POSITIONS_PER_ASSET_SETTING) {
+                match raw.trim().parse::<u32>() {
+                    Ok(n) if n >= 1 => {
+                        self.config
+                            .positions
+                            .account_max_positions_per_asset
+                            .insert(account_id_owned.clone(), n);
+                        if account_id.as_str() == default_id.as_str()
+                            && self.config.max_positions_per_asset.is_none()
+                        {
+                            self.config.positions.max_positions_per_asset = n;
                         }
+                        self.positions.set_config(self.config.positions.clone());
                     }
+                    _ => tracing::warn!(
+                        account = %account_id,
+                        value = %raw,
+                        "account_settings positions.max_positions_per_asset is invalid (< 1 or unparseable) — boot value stands"
+                    ),
                 }
             }
+            if account_id.as_str() == default_id.as_str()
+                && let Some(raw) = keys.get(BULKHEAD_ENABLED_SETTING)
+            {
+                let v = raw.trim().to_ascii_lowercase();
+                if matches!(v.as_str(), "true" | "false" | "1" | "0") {
+                    self.risk.config_mut().bulkhead.enabled = matches!(v.as_str(), "true" | "1");
+                }
+            }
+            if account_id.as_str() == default_id.as_str()
+                && let Some(raw) = keys.get(MAKER_ENTRY_STALE_TTL_MS_SETTING)
+            {
+                match raw.trim().parse::<i64>() {
+                    Ok(v) if (0..=600_000).contains(&v) => {
+                        self.config.maker_entry_stale_ttl_ms = v;
+                    }
+                    _ => tracing::warn!(
+                        account = %account_id,
+                        value = %raw,
+                        "account_settings engine.maker_entry_stale_ttl_ms is invalid — boot value stands"
+                    ),
+                }
+            }
+            // Note: BK_SIZE_PCT in SQLite account_settings is authoritative for
+            // sizing; stale POLICY_BUDGET_RATIO rows no longer silently downgrade it.
             // Round anchor: only applied to accounts that exist in the book.
             if let Some(raw) = keys.get(ROUND_DURATION_SETTING) {
                 let sec: i64 = match raw.trim().parse() {

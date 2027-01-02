@@ -3,9 +3,9 @@
   "version": "0.1.0",
   "api": "1.0",
   "entry": "strategy.lua",
-  "sha256": "6c323602b6f1d2387649b98b931f7d025aa450c91380ed077b5b77e2b229d3ac",
+  "sha256": "df7c26c324ff26d3c97a5e601182babea655a7943abc047b331a072734ed73bb",
   "author": "BlitzkriegBot",
-  "description": "Latency-Resilient Mid-Band Fast-Impulse 5m Taker: captures 5s :RAW spot impulse continuations in the balanced 0.55-0.76 ask band (tl 35-240s, sop >= 6*scale bps, r5 >= 6 bps, BTC-aligned, strict +2c limit capped at 0.76) with -18 bps spot-reversal thesis-death exit.",
+  "description": "Mid-Band Impulse 5m Taker: delay-resilient spot impulse continuation taker (ALL assets, px 0.80-0.90, tl 30-240s, max_tok_mad <= 0.015, net BS edge >= 0.02) with strike-anchored thesis-death exit.",
   "holds_to_settlement": true,
   "entry_maker": false,
   "gate_exemptions": {
@@ -16,7 +16,7 @@
   "tunables": {
     "assets": {
       "type": "string",
-      "default": "BTC,ETH,SOL,XRP,DOGE"
+      "default": "ALL"
     },
     "min_tl": {
       "type": "int",
@@ -32,61 +32,61 @@
     },
     "min_sop": {
       "type": "decimal",
-      "default": "7.5",
+      "default": "12.0",
       "min": "2.0",
       "max": "50.0"
     },
     "min_r5": {
       "type": "decimal",
-      "default": "4.5",
+      "default": "4.0",
       "min": "2.0",
       "max": "30.0"
     },
     "min_r15": {
       "type": "decimal",
-      "default": "3.0",
+      "default": "1.0",
       "min": "-20.0",
       "max": "30.0"
     },
     "max_v3": {
       "type": "decimal",
-      "default": "95.0",
+      "default": "120.0",
       "min": "20.0",
       "max": "300.0"
     },
     "alt_sop_scale": {
       "type": "decimal",
-      "default": "1.35",
+      "default": "1.2",
       "min": "1.0",
       "max": "3.5"
     },
     "btc_align_bps": {
       "type": "decimal",
-      "default": "4.5",
+      "default": "-20.0",
       "min": "-20.0",
       "max": "30.0"
     },
     "px_min": {
       "type": "decimal",
-      "default": "0.58",
+      "default": "0.80",
       "min": "0.45",
-      "max": "0.72"
+      "max": "0.90"
     },
     "px_max": {
       "type": "decimal",
-      "default": "0.76",
+      "default": "0.88",
       "min": "0.60",
-      "max": "0.84"
+      "max": "0.95"
     },
     "max_spread": {
       "type": "decimal",
-      "default": "0.035",
+      "default": "0.04",
       "min": "0.005",
       "max": "0.12"
     },
     "min_ask_depth": {
       "type": "decimal",
-      "default": "25.0",
+      "default": "15.0",
       "min": "0.0",
       "max": "2000.0"
     },
@@ -119,6 +119,24 @@
       "default": "3",
       "min": "1",
       "max": "5"
+    },
+    "min_snr": {
+      "type": "decimal",
+      "default": "0.0",
+      "min": "0.0",
+      "max": "1.5"
+    },
+    "max_tok_mad": {
+      "type": "decimal",
+      "default": "0.03",
+      "min": "0.005",
+      "max": "10.0"
+    },
+    "min_bs_edge": {
+      "type": "decimal",
+      "default": "0.02",
+      "min": "-1.0",
+      "max": "0.50"
     }
   }
 }

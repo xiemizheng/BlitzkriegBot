@@ -30,9 +30,20 @@ pub const SIZE_PCT_SETTING: &str = "BK_SIZE_PCT";
 /// (`0` = off / unlimited).
 pub const MAX_POSITIONS_SETTING: &str = "positions.max_positions";
 
+/// The `account_settings` key carrying the per-asset concurrent position cap
+/// (`>= 1`).
+pub const MAX_POSITIONS_PER_ASSET_SETTING: &str = "positions.max_positions_per_asset";
+
+/// The `account_settings` key toggling the multi-modal capital bulkhead
+/// (`"true"` | `"false"`).
+pub const BULKHEAD_ENABLED_SETTING: &str = "risk.bulkhead_enabled";
+
 /// The `account_settings` keys carrying the per-entry share band.
 pub const MIN_SHARES_SETTING: &str = "engine.min_shares";
 pub const MAX_SHARES_SETTING: &str = "engine.max_shares";
+/// The `account_settings` key carrying the stale Maker entry sweep TTL in ms
+/// (`0` = disabled).
+pub const MAKER_ENTRY_STALE_TTL_MS_SETTING: &str = "engine.maker_entry_stale_ttl_ms";
 
 /// The `account_settings` key carrying an account's round-duration anchor in
 /// seconds — the `ACCOUNT_<ID>_ROUND_DURATION_SEC` key's DB twin (same
@@ -61,6 +72,8 @@ pub fn default_trading_assets() -> Vec<String> {
 pub const AUTO_ROUTE_SETTING: &str = "strategy.auto_route";
 /// Account + per-strategy trading-window risk policy JSON.
 pub const TRADING_WINDOWS_SETTING: &str = "risk.trading_windows";
+/// Per-account SDARE adaptive risk control mode and parameter configuration JSON.
+pub const SDARE_CONFIG_SETTING: &str = "risk.sdare.config";
 
 /// Per-account runtime operational guardrails (SQLite-persisted; `.env` is
 /// read-only cold-boot fallback).
@@ -85,6 +98,13 @@ pub const POLYMARKET_HEARTBEAT_META: &str = "polymarket_heartbeat_enabled";
 /// (nonce || ciphertext || tag). The master key is `BLITZKRIEG_DB_KEY`;
 /// the plaintext value never lands anywhere on disk.
 pub const CREDENTIAL_META_PREFIX: &str = "credential.";
+
+/// `kernel_meta` key prefix for per-account encrypted credential values:
+/// `account_credential.<account_id>.<ENV_VAR_NAME>` → AES-256-GCM sealed blob,
+/// base64-encoded (`nonce || ciphertext || tag`). Separate from legacy global
+/// `CREDENTIAL_META_PREFIX` so per-account secrets are never injected into the
+/// process-global environment and never collide across sibling accounts.
+pub const ACCOUNT_CREDENTIAL_META_PREFIX: &str = "account_credential.";
 
 /// One row of the `accounts` table — the durable account book's raw shape.
 /// The boot parses these into `Account` values (fail-closed on malformed
@@ -720,9 +740,14 @@ impl crate::service::Core {
         patch: &crate::schema::SetSystemicLimitsParams,
     ) -> AccountRiskLimits {
         let mut row = base.clone();
+        let source = if self.store.is_some() {
+            LimitSource::Sqlite
+        } else {
+            LimitSource::Flag
+        };
         let set = |bound: &mut Bound, to: Option<Decimal>| {
             if let Some(v) = to {
-                *bound = Bound::new(v, LimitSource::Flag);
+                *bound = Bound::new(v, source);
             }
         };
         set(&mut row.max_single_loss_usd, patch.max_single_loss_usd);
